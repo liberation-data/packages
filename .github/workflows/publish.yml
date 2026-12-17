@@ -103,7 +103,7 @@ jobs:
             --key-fpr "$SIGNING_FPR" --public-key keys/liberation-data.asc ${REQUIRE:+--require "$REQUIRE"}
           python3 -I -c 'import json; d = json.load(open("site/packages.json"))
           print("| Package | Version |\n|---|---|")
-          for p in d["packages"]: print(f"| {p[\"package\"]} | {p[\"version\"]} |")' >> "$GITHUB_STEP_SUMMARY"
+          for p in d["packages"]: print("| %s | %s |" % (p["package"], p["version"]))' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Forget the key
         if: always()

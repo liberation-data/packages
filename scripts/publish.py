@@ -354,8 +354,13 @@ def select_releases(cfg, product, source, cache, require):
             version = tag[1:]
             deb = download(source, r['assets'][product['deb_asset']], cache, f'{label} {product["deb_asset"]}')
             rpm = download(source, r['assets'][product['rpm_asset']], cache, f'{label} {product["rpm_asset"]}')
-            inspect_deb(deb, product, version, f'{label} {product["deb_asset"]}')
-            info = inspect_rpm(rpm, product, version, f'{label} {product["rpm_asset"]}')
+            try:
+                inspect_deb(deb, product, version, f'{label} {product["deb_asset"]}')
+                info = inspect_rpm(rpm, product, version, f'{label} {product["rpm_asset"]}')
+            except (subprocess.CalledProcessError, tarfile.TarError) as e:
+                # A release asset that dpkg-deb or rpm can't read is a bad release, not a reason to stop publishing
+                # every other product. (A failed download still stops the run: it would silently drop a release.)
+                raise Check(f'{label}: a package is not readable ({e})')
             chosen.append((tag, deb, rpm, info))
             note(f'{label}: checked')
         except Check as e:
@@ -473,7 +478,8 @@ def main():
         die(f'{a.public_key} is missing: the maintainer makes the key with scripts/new-signing-key.sh')
     if key_fingerprints(a.public_key) != [fpr]:
         die(f'{a.public_key} is not exactly the public key {fpr}')
-    if fpr not in out(['gpg', '--batch', '--with-colons', '--list-secret-keys', fpr]):
+    if fpr not in subprocess.run(['gpg', '--batch', '--with-colons', '--list-secret-keys', fpr],
+                                 capture_output=True, text=True).stdout:
         die(f'GNUPGHOME has no secret key {fpr}')
     require = None
     if a.require:

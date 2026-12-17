@@ -37,7 +37,7 @@ backup=
 while [ $# -gt 0 ]; do
   case $1 in
     --backup-dir) backup=${2:?--backup-dir needs a folder}; shift 2 ;;
-    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done

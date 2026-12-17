@@ -69,6 +69,12 @@ printf '%s\n' "$pass" | run_script --backup-dir "$work/repo/inside" > "$work/out
 check "a backup folder inside the repository is refused" '[ "$rc3" != 0 ] && grep -q "outside this repository" "$work/out3.txt"'
 printf 'short\n' | run_script --backup-dir "$work/backup" > "$work/out4.txt" 2>&1 && rc4=0 || rc4=$?
 check "a short passphrase is refused before any key is made" '[ "$rc4" != 0 ] && grep -q "12 characters" "$work/out4.txt" && [ "$(grep -c "secret set" "$work/gh/argv.log")" = 1 ]'
+env -i HOME="$work/home" PATH="$work/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR="$work/tmp" GH_STUB="$work/gh" \
+  PACKAGES_REPO=liberation-data/elsewhere LANG=C.UTF-8 bash "$work/repo/scripts/new-signing-key.sh" \
+  --backup-dir "$work/backup" < <(printf '%s\n' "$pass") > "$work/out5.txt" 2>&1 && rc5=0 || rc5=$?
+check "a repository without a publish environment is refused before any key is made" '[ "$rc5" != 0 ] && grep -q "no .publish. environment" "$work/out5.txt" && [ "$(grep -c "secret set" "$work/gh/argv.log")" = 1 ]'
+run_script --help > "$work/help.txt" 2>&1
+check "--help prints the header and no code" 'grep -q "^# Needs gpg" "$work/help.txt" && ! grep -q -e "^set " -e "^repo=" "$work/help.txt"'
 check "no temporary GNUPGHOME is left by the refused runs" '[ -z "$(ls -A "$work/tmp")" ]'
 
 if [ "$fails" = 0 ]; then echo "All signing-key checks passed."; else echo "$fails check(s) failed"; exit 1; fi

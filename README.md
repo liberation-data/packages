@@ -261,6 +261,7 @@ Cloudflare token.
 ```sh
 test/e2e.sh <empty folder>                # containers: podman or docker
 test/signing-key-test.sh <empty folder>   # the key script, with a stub gh and a throwaway HOME
+python3 -I test/publish_test.py           # publish.py's digest and marker checks, no tools needed
 ```
 
 **`test/e2e.sh`** builds dummy releases in a container with the publish runner's tools, signs them with a throwaway
@@ -270,5 +271,5 @@ github.com and GitHub's asset host. Then Fedora and Ubuntu clients:
 - install, upgrade and roll back;
 - refuse tampered and unsigned indexes, and a tampered package.
 
-The hosts' logs must show apt and dnf following the redirects to the asset host. Both tests run on every pull request
+The hosts' logs must show apt and dnf following the redirects to the asset host. All three run on every pull request
 (`.github/workflows/test.yml`).

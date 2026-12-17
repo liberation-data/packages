@@ -77,9 +77,11 @@ check "throwaway key made" '[[ "$fpr" =~ ^[0-9A-F]{40}$ ]]'
 
 # --- releases and the first publish -------------------------------------------------------------------------------
 
-step "Dummy releases: v0.8.0 (excluded), v0.9.0 (no marker), v1.0.0, v2.0.0 (pre-release)"
+step "Dummy releases: v0.8.0 (excluded), v0.9.0 (no marker), v0.9.5 (unreadable .deb), v1.0.0, v2.0.0 (pre-release)"
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v0.8.0 0.8.0 >/dev/null
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v0.9.0 0.9.0 --no-marker >/dev/null
+b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v0.9.5 0.9.5 >/dev/null
+printf 'not a deb' > "$releases/v0.9.5/ld-selftest-linux-amd64.deb"
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.0 1.0.0 >/dev/null
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v2.0.0 2.0.0 >/dev/null
 touch "$releases/v2.0.0/PRERELEASE"
@@ -97,6 +99,7 @@ cat "$work/publish-1.log"
 versions() { python3 -I -c 'import json,sys; print(" ".join(p["version"] for p in json.load(open(sys.argv[1]))["packages"]))' "$1"; }
 check "only v1.0.0 is published" '[ "$(versions "$work/site-1/packages.json")" = "1.0.0" ]'
 check "v0.9.0 is skipped for its missing marker" 'grep -q "v0.9.0.*installed-by-package marker" "$work/publish-1.log"'
+check "v0.9.5 is skipped for its unreadable .deb" 'grep -q "v0.9.5: a package is not readable.*not published" "$work/publish-1.log"'
 check "the signed rpm is attached to the packages release" '[ -f "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm" ]'
 check "_redirects sends the product's pool to its releases" 'grep -qx "/deb/pool/selftest/:tag/:file $github/liberation-data/selftest/releases/download/:tag/:file 302" "$work/site-1/_redirects"'
 check "the setup files name the site" 'grep -q "^baseurl=$site_url/rpm$" "$work/site-1/liberation-data.repo" && grep -q "^URIs: $site_url/deb$" "$work/site-1/liberation-data.sources"'
@@ -107,6 +110,9 @@ publish site-y --require ld-selftest=liberation-data/selftest@v0.8.0 > "$work/pu
 check "a dispatched excluded release fails the run" '[ "$rc" != 0 ] && grep -q "excluded" "$work/publish-y.log"'
 publish site-z --require ld-selftest=liberation-data/other@v1.0.0 > "$work/publish-z.log" 2>&1 && rc=0 || rc=$?
 check "a dispatch from a repository not on the allowlist fails the run" '[ "$rc" != 0 ] && grep -q "is not in" "$work/publish-z.log"'
+b env GNUPGHOME=/work/gnupg-other python3 -I /src/scripts/publish.py --config /src/test/products.toml --source local:/work/gh \
+  --out /work/site-k --work /work/build --key-fpr "$fpr" --public-key /work/key.asc > "$work/publish-k.log" 2>&1 && rc=0 || rc=$?
+check "a keyring without the secret key fails the run, saying so" '[ "$rc" != 0 ] && grep -q "has no secret key" "$work/publish-k.log"'
 
 ln -sfn site-1 "$work/site"
 step "Hosts"
@@ -272,6 +278,17 @@ b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.3 1.0.3 >/dev/
 publish site-3 > "$work/publish-3.log" 2>&1 || { cat "$work/publish-3.log"; failed "publish without --require"; }
 check "the three newest are published, the oldest dropped" '[ "$(versions "$work/site-3/packages.json")" = "1.0.3 1.0.2 1.0.1" ]'
 check "the dropped release's signed rpm stays on its release" '[ -f "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm" ]'
+
+step "An attached signed rpm that isn't the key's, or isn't the release's package, is never used"
+rpm13=$work/gh/liberation-data/packages/ld-selftest-v1.0.3/ld-selftest-1.0.3-1.x86_64.rpm
+cp -p "$rpm13" "$work/removed/good-1.0.3.rpm"
+cp "$releases/v1.0.3/ld-selftest-linux-x86_64.rpm" "$rpm13"
+publish site-u > "$work/publish-u.log" 2>&1 && rc=0 || rc=$?
+check "an unsigned rpm on the packages release fails the run" '[ "$rc" != 0 ] && grep -q "v1.0.3 ld-selftest-1.0.3-1.x86_64.rpm is not signed by the key" "$work/publish-u.log"'
+cp "$work/gh/liberation-data/packages/ld-selftest-v1.0.2/ld-selftest-1.0.2-1.x86_64.rpm" "$rpm13"
+publish site-v > "$work/publish-v.log" 2>&1 && rc=0 || rc=$?
+check "another signed package on the packages release fails the run" '[ "$rc" != 0 ] && grep -q "is not the same package as" "$work/publish-v.log"'
+cp -p "$work/removed/good-1.0.3.rpm" "$rpm13"
 
 echo
 if [ "$fails" = 0 ]; then echo "All end-to-end checks passed."; else echo "$fails check(s) failed."; exit 1; fi

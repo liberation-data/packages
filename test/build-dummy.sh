@@ -2,15 +2,18 @@
 # Builds the dummy product's packages for test/e2e.sh, the way the real ones are laid out: the app under a folder of
 # /opt whose name has a space, and the installed-by-package marker in /usr/share/<package>/.
 #
-#   build-dummy.sh <release folder> <version> [--no-marker | --obsoletes]
-# (--obsoletes: the .rpm obsoletes another package, which publish.py must refuse) writes <release folder>/ld-selftest-linux-amd64.deb and ld-selftest-linux-x86_64.rpm. Needs dpkg-deb and rpmbuild.
+#   build-dummy.sh <release folder> <version> [--no-marker | --obsoletes | --latin1]
+# (--obsoletes: the .rpm obsoletes another package, which publish.py must refuse; --latin1: the .deb's description has
+# a byte that isn't UTF-8, which publish.py must skip) writes <release folder>/ld-selftest-linux-amd64.deb and ld-selftest-linux-x86_64.rpm. Needs dpkg-deb and rpmbuild.
 set -euo pipefail
-out=${1:?usage: build-dummy.sh <release folder> <version> [--no-marker | --obsoletes]}
+out=${1:?usage: build-dummy.sh <release folder> <version> [--no-marker | --obsoletes | --latin1]}
 version=${2:?version}
 marker=yes
 [ "${3:-}" = --no-marker ] && marker=no
 obsoletes=no
 [ "${3:-}" = --obsoletes ] && obsoletes=yes
+latin1=no
+[ "${3:-}" = --latin1 ] && latin1=yes
 pkg=ld-selftest
 prefix='/opt/LD Selftest'
 mkdir -p "$out"
@@ -33,6 +36,7 @@ Maintainer: Package repository self-test <packages@liberation-data.com>
 Description: Package repository self-test
  A dummy package for the package repository's end-to-end test.
 CONTROL
+[ $latin1 = no ] || printf ' Caf\xe9.\n' >> "$root/DEBIAN/control"
 dpkg-deb --root-owner-group --build "$root" "$out/$pkg-linux-amd64.deb" >/dev/null
 
 # .rpm

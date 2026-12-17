@@ -92,6 +92,17 @@ check "a failed gh secret set fails the run" '[ "$rc8" != 0 ]'
 check "after a failure past key creation, no temporary GNUPGHOME is left" '[ -z "$(ls -A "$work/tmp")" ]'
 check "after a failure past key creation, no public key is written" '[ ! -e "$work/repo/keys/liberation-data.asc" ]'
 check "after a failure past key creation, no key material in the output" '! grep -q -e "PRIVATE" -e "BEGIN PGP" -e "horse" "$work/out8.txt"'
+# A backup that doesn't decrypt (a gpg whose --decrypt fails, ahead on PATH): the key never reaches CI.
+real_gpg=$(command -v gpg)
+mkdir -p "$work/bin-nodecrypt" "$work/backup-nodecrypt"
+printf '#!/usr/bin/env bash\nfor a; do [ "$a" != --decrypt ] || exit 2; done\nexec %q "$@"\n' "$real_gpg" \
+  > "$work/bin-nodecrypt/gpg"
+chmod +x "$work/bin-nodecrypt/gpg"
+printf '%s\n' "$pass" | env -i HOME="$work/home" PATH="$work/bin-nodecrypt:$work/bin:/usr/local/bin:/usr/bin:/bin" \
+  TMPDIR="$work/tmp" GH_STUB="$work/gh" LANG=C.UTF-8 bash "$work/repo/scripts/new-signing-key.sh" \
+  --backup-dir "$work/backup-nodecrypt" > "$work/out9.txt" 2>&1 && rc9=0 || rc9=$?
+check "a backup that doesn't decrypt stops the run before gh secret set" '[ "$rc9" != 0 ] && grep -q "doesn.t decrypt: nothing was set in CI" "$work/out9.txt" && [ "$(grep -c "secret set" "$work/gh/argv.log")" = 2 ]'
+check "after a backup that doesn't decrypt, no temporary GNUPGHOME and no public key" '[ -z "$(ls -A "$work/tmp")" ] && [ ! -e "$work/repo/keys/liberation-data.asc" ]'
 run_script --help > "$work/help.txt" 2>&1
 check "--help prints the header and no code" 'grep -q "^# Needs gpg" "$work/help.txt" && ! grep -q -e "^set " -e "^repo=" "$work/help.txt"'
 check "no temporary GNUPGHOME is left by the refused runs" '[ -z "$(ls -A "$work/tmp")" ]'

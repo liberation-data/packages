@@ -88,12 +88,13 @@ check "throwaway key made" '[[ "$fpr" =~ ^[0-9A-F]{40}$ ]]'
 
 # --- releases and the first publish -------------------------------------------------------------------------------
 
-step "Dummy releases: v0.8.0 (excluded), v0.9.0 (no marker), v0.9.5 (unreadable .deb), v0.9.7 (obsoletes), v1.0.0, v2.0.0 (pre-release)"
+step "Dummy releases: v0.8.0 (excluded), v0.9.0 (no marker), v0.9.5 (unreadable .deb), v0.9.7 (obsoletes), v0.9.8 (.deb not UTF-8), v1.0.0, v2.0.0 (pre-release)"
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v0.8.0 0.8.0 >/dev/null
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v0.9.0 0.9.0 --no-marker >/dev/null
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v0.9.5 0.9.5 >/dev/null
 printf 'not a deb' > "$releases/v0.9.5/ld-selftest-linux-amd64.deb"
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v0.9.7 0.9.7 --obsoletes >/dev/null
+b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v0.9.8 0.9.8 --latin1 >/dev/null
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.0 1.0.0 >/dev/null
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v2.0.0 2.0.0 >/dev/null
 touch "$releases/v2.0.0/PRERELEASE"
@@ -113,6 +114,7 @@ check "only v1.0.0 is published" '[ "$(versions "$work/site-1/packages.json")" =
 check "v0.9.0 is skipped for its missing marker" 'grep -q "v0.9.0.*installed-by-package marker" "$work/publish-1.log"'
 check "v0.9.5 is skipped for its unreadable .deb" 'grep -q "v0.9.5: a package is not readable.*not published" "$work/publish-1.log"'
 check "v0.9.7 is skipped for obsoleting another package" 'grep -q "v0.9.7 .*obsoletes other-product.*not published" "$work/publish-1.log"'
+check "v0.9.8 is skipped for a .deb control that isn't UTF-8" 'grep -q "v0.9.8: a package is not readable.*utf-8.*not published" "$work/publish-1.log"'
 check "the signed rpm is attached to the packages release" '[ -f "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm" ]'
 check "_redirects sends the product's pool to its releases" 'grep -qx "/deb/pool/selftest/:tag/:file $github/liberation-data/selftest/releases/download/:tag/:file 302" "$work/site-1/_redirects"'
 check "the setup files name the site" 'grep -q "^baseurl=$site_url/rpm$" "$work/site-1/liberation-data.repo" && grep -q "^URIs: $site_url/deb$" "$work/site-1/liberation-data.sources"'

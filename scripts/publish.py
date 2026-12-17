@@ -253,6 +253,8 @@ def inspect_deb(path, product, version, label):
         raise Check(f'{label}: version {f.get("Version")!r} is not the tag\'s {version}')
     if f.get('Architecture') not in ('amd64', 'all'):
         raise Check(f'{label}: architecture {f.get("Architecture")!r} is not amd64')
+    # apt-ftparchive copies the whole control file into Packages, which build_apt reads as UTF-8: check it reads now.
+    out(['dpkg-deb', '-f', path])
     marker_path = f'./usr/share/{product["package"]}/installed-by-package'
     marker, paths = None, []
     proc = subprocess.Popen(['dpkg-deb', '--fsys-tarfile', path], stdout=subprocess.PIPE)
@@ -371,9 +373,10 @@ def select_releases(cfg, product, source, cache, require):
             try:
                 inspect_deb(deb, product, version, f'{label} {product["deb_asset"]}')
                 info = inspect_rpm(rpm, product, version, f'{label} {product["rpm_asset"]}')
-            except (subprocess.CalledProcessError, tarfile.TarError) as e:
-                # A release asset that dpkg-deb or rpm can't read is a bad release, not a reason to stop publishing
-                # every other product. (A failed download still stops the run: it would silently drop a release.)
+            except (subprocess.CalledProcessError, tarfile.TarError, UnicodeDecodeError) as e:
+                # A release asset that dpkg-deb or rpm can't read, or whose header strings aren't UTF-8 (out() decodes
+                # them), is a bad release, not a reason to stop publishing every other product. (A failed download
+                # still stops the run: it would silently drop a release.)
                 raise Check(f'{label}: a package is not readable ({e})')
             chosen.append((tag, deb, rpm, info))
             note(f'{label}: checked')

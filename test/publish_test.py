@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/publish.py's checks that need no packaging tools: the digest check on every download, the
-installed-by-package marker, the rpm header checks, which releases a run picks (and when a dispatched one fails it), and
-products.toml's checks. (test/e2e.sh drives the rest with real packages.)
+installed-by-package marker, the rpm header checks, which releases a run picks (and when a dispatched one fails it),
+finding an already signed rpm on GitHub (a stub gh), and products.toml's checks. (test/e2e.sh drives the rest with real packages.)
 
   python3 -I test/publish_test.py
 """
@@ -9,8 +9,11 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 import os
+import shlex
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -157,6 +160,16 @@ class SelectReleases(unittest.TestCase):
                     self.rel('v0.10.1-rc1'), self.rel('v0.8.0')]
         self.assertEqual(self.select(releases, exclude=['v0.9.0']), ['v0.10.0', 'v0.8.0'])
 
+    def test_package_metadata_that_isnt_utf8_skips_the_release(self):
+        # dpkg-deb and rpm print header strings as they are; out() decodes them as UTF-8. A crafted byte must skip
+        # the release (a warning), not end the run with a traceback that stops every product's publish.
+        latin1 = [sys.executable, '-I', '-c', 'import sys; sys.stdout.buffer.write(b"caf\\xe9")']
+        publish.inspect_rpm = lambda path, product, version, label: publish.out(latin1) if path == 'latin1' else {}
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(self.select([self.rel('v1.0.0'), self.rel('v1.1.0', rpm='latin1')]), ['v1.0.0'])
+        self.assertIn('v1.1.0: a package is not readable', log.getvalue())
+        assert_dies(self, 'not readable', self.select, [self.rel('v1.1.0', rpm='latin1')], 'v1.1.0')
+
     def test_required_release_refusals_fail_the_run(self):
         for releases, tag, exclude, why in (
                 ([self.rel('v1.0.0', full=False)], 'v1.0.0', (), 'no full release'),
@@ -165,6 +178,38 @@ class SelectReleases(unittest.TestCase):
                 ([self.rel('v1.0.0'), self.rel('v1.1.0'), self.rel('v1.2.0')], 'v1.0.0', (), 'not among the 2 newest')):
             with self.subTest(why=why):
                 assert_dies(self, why, self.select, releases, tag, exclude)
+
+
+class SignedAsset(unittest.TestCase):
+    """GitHubSource.signed_asset, with a stub gh on PATH: an asset not fully uploaded or a release GitHub says is not
+    found means "sign it now"; any other gh failure stops the run, so an API outage never leads to signing again."""
+
+    def asset(self, stdout, stderr='', rc=0):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        with open(os.path.join(d, 'gh'), 'w') as f:
+            f.write(f'#!/bin/sh\nprintf %s {shlex.quote(stdout)}\nprintf %s {shlex.quote(stderr)} >&2\nexit {rc}\n')
+        os.chmod(os.path.join(d, 'gh'), 0o755)
+        path = os.environ['PATH']
+        self.addCleanup(os.environ.__setitem__, 'PATH', path)
+        os.environ['PATH'] = d + os.pathsep + path
+        return publish.GitHubSource().signed_asset('o/packages', 'app-v1.0.0', 'app.rpm')
+
+    def release(self, state):
+        return json.dumps({'assets': [{'name': 'other.rpm', 'state': 'uploaded', 'browser_download_url': 'u0'},
+                                      {'name': 'app.rpm', 'state': state, 'browser_download_url': 'u',
+                                       'digest': 'sha256:' + 'a' * 64}]})
+
+    def test_uploaded_asset(self):
+        self.assertEqual(self.asset(self.release('uploaded')),
+                         {'url': 'u', 'digest': 'sha256:' + 'a' * 64, 'uploaded': True})
+
+    def test_no_asset_yet(self):
+        self.assertIsNone(self.asset(self.release('starter')))
+        self.assertIsNone(self.asset('', 'gh: Not Found (HTTP 404)', 1))
+
+    def test_other_failure_stops_the_run(self):
+        assert_dies(self, 'reading o/packages release app-v1.0.0', self.asset, '', 'HTTP 502: Bad Gateway', 1)
 
 
 class LoadConfig(unittest.TestCase):

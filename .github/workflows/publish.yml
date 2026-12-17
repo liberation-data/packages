@@ -105,11 +105,16 @@ jobs:
           print("| Package | Version |\n|---|---|")
           for p in d["packages"]: print("| %s | %s |" % (p["package"], p["version"]))' >> "$GITHUB_STEP_SUMMARY"
 
+      # Also when "The signing key" failed after importing (a wrong fingerprint): GNUPGHOME isn't in GITHUB_ENV then,
+      # so the home is named here. The agent is stopped by --homedir, before its home is deleted.
       - name: Forget the key
         if: always()
         run: |
-          gpgconf --kill all || true
-          [ -z "${GNUPGHOME:-}" ] || rm -rf -- "$GNUPGHOME"
+          home="${GNUPGHOME:-$RUNNER_TEMP/gnupg}"
+          if [ -d "$home" ]; then
+            gpgconf --homedir "$home" --kill all || true
+            rm -rf -- "$home"
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:

@@ -11,7 +11,7 @@
 # - a Fedora client and an Ubuntu client add the repository as the README says, install, upgrade and roll back;
 # - tampered or unsigned indexes and a tampered package are refused;
 # - the hosts' logs prove apt and dnf followed the redirects to the asset host;
-# - scripts/verify-site.py checks the site from outside.
+# - scripts/verify-site.py checks the site from outside, and fails on each spoiled one.
 #
 #   test/e2e.sh <empty work folder>
 # Environment: CONTAINER_RUNTIME (podman or docker; default: whichever is found), UBUNTU_IMAGE, FEDORA_IMAGE.
@@ -35,12 +35,22 @@ releases=$work/gh/liberation-data/selftest
 
 containers=()
 server_pid=
+# The keyrings (gnupg, gnupg-other) are used only inside builder containers, whose gpg daemons end with the container;
+# stopping them here as well, by --homedir, covers a test that is cut short mid-container.
+stop_gpg() {
+  local d
+  for d in "$work/gnupg" "$work/gnupg-other"; do
+    [ ! -d "$d" ] || gpgconf --homedir "$d" --kill all >/dev/null 2>&1 || true
+  done
+}
 cleanup() {
   local c
   for c in "${containers[@]}"; do "$rt" rm -f "$c" >/dev/null 2>&1 || true; done
   [ -z "$server_pid" ] || kill "$server_pid" 2>/dev/null || true
+  stop_gpg
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 fails=0
 pass() { echo "ok   $1"; }
@@ -71,6 +81,7 @@ b bash -c '
   gpg --batch --with-colons --list-secret-keys | awk -F: "\$1==\"fpr\" {print \$10; exit}" > /work/fpr
   gpg --batch --armor --export "$(cat /work/fpr)" > /work/key.asc
   GNUPGHOME=/work/gnupg-other gpg --batch --quiet --passphrase "" --quick-generate-key "Other <other@example.test>" rsa3072 cert,sign never
+  gpgconf --kill all; GNUPGHOME=/work/gnupg-other gpgconf --kill all
   chmod -R a+rX /work/gnupg /work/gnupg-other' 2>/dev/null
 fpr=$(cat "$work/fpr")
 check "throwaway key made" '[[ "$fpr" =~ ^[0-9A-F]{40}$ ]]'
@@ -223,6 +234,14 @@ refused() {  # refused <name> <pattern> <command...>: the command fails, saying 
   failed "$name"
   printf '%s\n' "$output" | tail -8 | sed 's/^/     /'
 }
+v=0
+verify_refuses() {  # verify_refuses <name> <pattern>: scripts/verify-site.py fails on the live site, saying <pattern>
+  local log rc
+  v=$((v + 1)); log=$work/verify-bad-$v.log
+  b python3 -I /src/scripts/verify-site.py --site-url "$site_url" --public-key /work/key.asc --wait 0 > "$log" 2>&1 \
+    && rc=0 || rc=$?
+  if [ "$rc" != 0 ] && grep -E -q "$2" "$log"; then pass "$1"; else failed "$1"; tail -8 "$log" | sed 's/^/     /'; fi
+}
 
 bad_site bad-packages
 python3 -I - "$work/bad-packages/deb/dists/stable/main/binary-amd64" <<'EOF'
@@ -234,17 +253,21 @@ open(os.path.join(d, 'Packages.gz'), 'wb').write(gzip.compress(text, mtime=0))
 open(os.path.join(d, 'Packages.xz'), 'wb').write(lzma.compress(text))
 EOF
 refused "apt: a tampered Packages is refused" 'Hash Sum mismatch|unexpected size|Hashes of expected file' apt_fresh
+verify_refuses "verify-site: a tampered Packages fails" "Packages doesn't match InRelease"
 
 bad_site bad-unsigned
 mkdir -p "$work/removed"
 mv "$work/bad-unsigned/deb/dists/stable/InRelease" "$work/removed/InRelease"
 mv "$work/bad-unsigned/deb/dists/stable/Release.gpg" "$work/removed/Release.gpg"
 refused "apt: an unsigned index is refused" 'not signed' apt_fresh
+verify_refuses "verify-site: a missing InRelease fails" "doesn't serve the expected indexes"
 
 bad_site bad-otherkey
 b bash -c 'cd /work/bad-otherkey/deb/dists/stable && export GNUPGHOME=/work/gnupg-other \
-  && gpg --batch --yes --quiet --clearsign -o InRelease Release && gpg --batch --yes --quiet -abs -o Release.gpg Release' 2>/dev/null
+  && gpg --batch --yes --quiet --clearsign -o InRelease Release && gpg --batch --yes --quiet -abs -o Release.gpg Release \
+  && gpgconf --kill all' 2>/dev/null
 refused "apt: an index signed by another key is refused" 'NO_PUBKEY|not signed|BADSIG|public key is not available' apt_fresh
+verify_refuses "verify-site: an index signed by another key fails" 'InRelease does not verify'
 
 bad_site bad-repomd
 sed -i 's|<revision>|<revision>9|' "$work/bad-repomd/rpm/repodata/repomd.xml"
@@ -252,11 +275,22 @@ sed -i 's|<revision>|<revision>9|' "$work/bad-repomd/rpm/repodata/repomd.xml"
 # refusal is dnf's signature message and the install failing for want of the package.
 refused "dnf: a tampered repomd.xml is refused" 'signature verification error|Bad PGP signature' \
   dnf_fresh "install ld-selftest-1.0.1"
+verify_refuses "verify-site: a tampered repomd.xml fails" 'repomd.xml.asc does not verify'
 
 bad_site bad-repomd-unsigned
 mv "$work/bad-repomd-unsigned/rpm/repodata/repomd.xml.asc" "$work/removed/repomd.xml.asc"
 refused "dnf: an unsigned repomd.xml is refused" 'GPG signature is not available|signature verification error' \
   dnf_fresh "install ld-selftest-1.0.1"
+verify_refuses "verify-site: a missing repomd.xml.asc fails" 'repomd.xml.asc'
+
+bad_site bad-filelists
+filelists=$(find "$work/bad-filelists/rpm/repodata" -name '*filelists.xml.gz')
+printf 'x' >> "$filelists"
+verify_refuses "verify-site: a filelists that doesn't match repomd.xml fails" "filelists doesn't match repomd.xml"
+
+bad_site bad-public-key
+b bash -c 'GNUPGHOME=/work/gnupg-other gpg --batch --armor --export > /work/bad-public-key/liberation-data.asc' 2>/dev/null
+verify_refuses "verify-site: a served public key that isn't the key fails" "liberation-data.asc is not the public key"
 
 ln -sfn site-2 "$work/site"
 rpm11=$work/gh/liberation-data/packages/ld-selftest-v1.0.1/ld-selftest-1.0.1-1.x86_64.rpm
@@ -264,6 +298,7 @@ cp -p "$rpm11" "$work/removed/good.rpm"
 printf 'tampered' >> "$rpm11"
 refused "dnf: a tampered rpm on the release is refused" '[Cc]hecksum|[Ss]ize|[Dd]igest|mismatch|[Ii]nterrupted|Curl error' \
   dnf_fresh "install ld-selftest-1.0.1"
+verify_refuses "verify-site: a tampered rpm on the release fails" 'dnf ld-selftest 1.0.1: .* is not reachable as listed'
 cp -p "$work/removed/good.rpm" "$rpm11"
 check "Fedora: still 1.0.0 after the refused install" '[ "$(rpm_version)" = 1.0.0 ]'
 
@@ -291,6 +326,15 @@ cp "$work/gh/liberation-data/packages/ld-selftest-v1.0.2/ld-selftest-1.0.2-1.x86
 publish site-v > "$work/publish-v.log" 2>&1 && rc=0 || rc=$?
 check "another signed package on the packages release fails the run" '[ "$rc" != 0 ] && grep -q "is not the same package as" "$work/publish-v.log"'
 cp -p "$work/removed/good-1.0.3.rpm" "$rpm13"
+
+step "No gpg daemon outlives the test"
+stop_gpg
+no_daemons() {
+  local _
+  for _ in $(seq 50); do pgrep -f -- "--homedir ($work|/work)/" >/dev/null || return 0; sleep 0.1; done
+  return 1
+}
+check "no gpg daemon is left running for any home this test made" 'no_daemons'
 
 echo
 if [ "$fails" = 0 ]; then echo "All end-to-end checks passed."; else echo "$fails check(s) failed."; exit 1; fi

@@ -54,12 +54,15 @@ gh auth status >/dev/null 2>&1 || { echo "Sign in first: gh auth login" >&2; exi
 gh api "repos/$repo/environments/$env_name" >/dev/null 2>&1 \
   || { echo "$repo has no '$env_name' environment you can see: create it first" >&2; exit 1; }
 
-# The passphrase for the backup: asked before the key exists, so a typo costs nothing.
+# The passphrase for the backup: asked before the key exists, so a typo costs nothing. read fails at end of input
+# (a piped passphrase with no line break after it, or Ctrl-D): what it read is kept, and the checks below say why an
+# empty or short one is refused, rather than set -e ending the script without a word.
+pass1='' pass2=''
 if [ -t 0 ]; then
-  IFS= read -r -s -p 'Passphrase for the encrypted backup: ' pass1; echo >&2
-  IFS= read -r -s -p 'Again: ' pass2; echo >&2
+  IFS= read -r -s -p 'Passphrase for the encrypted backup: ' pass1 || true; echo >&2
+  IFS= read -r -s -p 'Again: ' pass2 || true; echo >&2
 else
-  IFS= read -r pass1; pass2=$pass1
+  IFS= read -r pass1 || true; pass2=$pass1
 fi
 [ "$pass1" = "$pass2" ] || { echo "The passphrases differ" >&2; exit 1; }
 [ ${#pass1} -ge 12 ] || { echo "Use a passphrase of 12 characters or more" >&2; exit 1; }
@@ -69,14 +72,14 @@ if [ -z "$base" ] || [ ! -d "$base" ] || [ ! -w "$base" ]; then base=${TMPDIR:-/
 GNUPGHOME=$(mktemp -d "$base/ld-signing.XXXXXXXX")
 export GNUPGHOME
 cleanup() {
-  gpgconf --kill all >/dev/null 2>&1 || true
   if [ -n "${GNUPGHOME:-}" ] && [ -d "$GNUPGHOME" ]; then
+    gpgconf --homedir "$GNUPGHOME" --kill all >/dev/null 2>&1 || true
     find "$GNUPGHOME" -type f -exec shred -u {} + 2>/dev/null || true
     rm -rf -- "$GNUPGHOME"
   fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM  # exit runs the EXIT trap, so cleanup runs on these too
 
 g() { gpg --batch --no-tty --quiet --pinentry-mode loopback "$@"; }
 g --passphrase '' --quick-generate-key "$uid" rsa4096 cert,sign never 2>/dev/null

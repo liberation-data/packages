@@ -5,7 +5,8 @@
 # Tests scripts/new-signing-key.sh with a stub gh, in a throwaway HOME and a copy of the scripts: no real key, no real
 # GitHub. Checks that the private key reaches only gh's stdin, never a command line or the output; that the backups
 # decrypt; that the public key is written and the temporary GNUPGHOME is gone; and that it refuses to run twice or to
-# put a backup inside the repository; and that a passphrase typed at a terminal is kept as typed.
+# put a backup inside the repository; that a failure after the key is made leaves no temporary GNUPGHOME; and that a
+# passphrase typed at a terminal is kept as typed.
 #
 #   test/signing-key-test.sh <empty work folder>
 set -euo pipefail
@@ -19,6 +20,10 @@ mkdir -p "$work/home" "$work/bin" "$work/repo/scripts" "$work/backup" "$work/tmp
 # This test's own gpg calls (reading what the script wrote) use a keyring of their own, not the caller's.
 export GNUPGHOME="$work/check-gnupg"
 install -d -m 700 "$GNUPGHOME"
+# Decrypting the backups starts a gpg-agent for this home: stop it however the test ends.
+stop_agent() { gpgconf --homedir "$GNUPGHOME" --kill all >/dev/null 2>&1 || true; }
+trap stop_agent EXIT
+trap 'exit 130' INT TERM
 cp "$src/scripts/new-signing-key.sh" "$work/repo/scripts/"
 cat > "$work/bin/gh" <<'EOF'
 #!/usr/bin/env bash
@@ -27,7 +32,7 @@ printf '%q ' "$@" >> "$GH_STUB/argv.log"; echo >> "$GH_STUB/argv.log"
 case "$1 $2" in
   "auth status") exit 0 ;;
   "api repos/liberation-data/packages/environments/publish") echo '{"name":"publish"}' ;;
-  "secret set") cat > "$GH_STUB/secret-$3" ;;
+  "secret set") if [ -e "$GH_STUB/fail-secret" ]; then cat > /dev/null; exit 1; fi; cat > "$GH_STUB/secret-$3" ;;
   "variable set") : ;;
   *) echo "stub gh: unexpected $*" >&2; exit 1 ;;
 esac
@@ -73,6 +78,20 @@ env -i HOME="$work/home" PATH="$work/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR="$
   PACKAGES_REPO=liberation-data/elsewhere LANG=C.UTF-8 bash "$work/repo/scripts/new-signing-key.sh" \
   --backup-dir "$work/backup" < <(printf '%s\n' "$pass") > "$work/out5.txt" 2>&1 && rc5=0 || rc5=$?
 check "a repository without a publish environment is refused before any key is made" '[ "$rc5" != 0 ] && grep -q "no .publish. environment" "$work/out5.txt" && [ "$(grep -c "secret set" "$work/gh/argv.log")" = 1 ]'
+printf '' | run_script --backup-dir "$work/backup" > "$work/out7.txt" 2>&1 && rc7=0 || rc7=$?
+check "no passphrase on stdin is refused, saying why" '[ "$rc7" != 0 ] && grep -q "12 characters" "$work/out7.txt"'
+# A failure after the key is made (gh secret set fails): the trap still wipes the temporary GNUPGHOME, and no public
+# key is written for a key that isn't in CI. The passphrase comes with no line break after it, and is still read.
+mkdir -p "$work/backup-fail"
+touch "$work/gh/fail-secret"
+printf '%s' "$pass" | run_script --backup-dir "$work/backup-fail" > "$work/out8.txt" 2>&1 && rc8=0 || rc8=$?
+rm "$work/gh/fail-secret"
+fpr8=$(sed -n 's/^.*liberation-data-packages-\([0-9A-F]\{40\}\)\.secret.*$/\1/p' <(ls "$work/backup-fail"))
+check "a passphrase with no line break after it is read" '[ -n "$fpr8" ] && gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$work/backup-fail/liberation-data-packages-$fpr8.secret.asc.gpg" 3< <(printf "%s\n" "$pass") 2>/dev/null | grep -q "BEGIN PGP PRIVATE KEY BLOCK"'
+check "a failed gh secret set fails the run" '[ "$rc8" != 0 ]'
+check "after a failure past key creation, no temporary GNUPGHOME is left" '[ -z "$(ls -A "$work/tmp")" ]'
+check "after a failure past key creation, no public key is written" '[ ! -e "$work/repo/keys/liberation-data.asc" ]'
+check "after a failure past key creation, no key material in the output" '! grep -q -e "PRIVATE" -e "BEGIN PGP" -e "horse" "$work/out8.txt"'
 run_script --help > "$work/help.txt" 2>&1
 check "--help prints the header and no code" 'grep -q "^# Needs gpg" "$work/help.txt" && ! grep -q -e "^set " -e "^repo=" "$work/help.txt"'
 check "no temporary GNUPGHOME is left by the refused runs" '[ -z "$(ls -A "$work/tmp")" ]'
@@ -100,5 +119,14 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))' \
   && rc6=0 || rc6=$?
 fpr6=$(sed -n 's/^Fingerprint: //p' "$work/out6.txt" | tr -d '\r')
 check "at a terminal, the backup decrypts with the passphrase as typed" '[ "$rc6" = 0 ] && gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$work/backup-tty/liberation-data-packages-$fpr6.secret.asc.gpg" 3< <(printf "%s\n" "$spaced") 2>/dev/null | grep -q "BEGIN PGP PRIVATE KEY BLOCK"'
+
+# No gpg daemon (agent, keyboxd) outlives its home: the script's temporary ones, nor this test's own once stopped.
+stop_agent
+no_daemons() {
+  local _
+  for _ in $(seq 50); do pgrep -f -- "--homedir $work/" >/dev/null || return 0; sleep 0.1; done
+  return 1
+}
+check "no gpg daemon is left running for any home in the work folder" 'no_daemons'
 
 if [ "$fails" = 0 ]; then echo "All signing-key checks passed."; else echo "$fails check(s) failed"; exit 1; fi

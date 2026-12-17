@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Checks the live site from outside, as a client would:
 
+- liberation-data.asc, the key users install, is the public key byte for byte.
 - InRelease and Release.gpg verify against the public key; each index file InRelease lists has the size and SHA256
-  it gives; repomd.xml.asc verifies repomd.xml, and primary.xml has the checksum repomd.xml gives.
+  it gives; repomd.xml.asc verifies repomd.xml, and every file repomd.xml lists (primary, filelists, other) has the
+  checksum it gives: dnf fetches filelists too, so one that doesn't match breaks it as surely as primary.
 - With --expect DIR (the site just built), the served InRelease and repomd.xml are DIR's: waits up to --wait seconds
   for a deployment to go live.
 - Every package the indexes list is reachable: for apt, <site>/deb/<Filename> answers with redirects ending in a 200
@@ -10,7 +12,8 @@
   nothing is downloaded. --min-redirects (default 1) is how many redirects each must follow at least.
 
 usage: verify-site.py --site-url URL --public-key keys/liberation-data.asc [--expect SITE] [--wait 300]
-Needs gpg, gpgv and curl. A CA bundle for tests: CURL_CA_BUNDLE.
+Needs gpg, gpgv and curl. A CA bundle for tests: CURL_CA_BUNDLE. gpg runs in a GNUPGHOME of its own, never the
+caller's, and its agent is stopped on the way out, so no gpg-agent outlives the check.
 """
 import argparse
 import gzip
@@ -54,6 +57,10 @@ def curl_head_chain(url):
     return len(blocks) - 1, status[-1], length
 
 
+def gpg_out(home, *args):
+    return subprocess.run(['gpg', '--homedir', home, '--batch', *args], capture_output=True)
+
+
 def gpgv(keyring, sig, data=None):
     cmd = ['gpgv', '--keyring', keyring, sig] + ([data] if data else [])
     return subprocess.run(cmd, capture_output=True).returncode == 0
@@ -69,8 +76,18 @@ def main():
     a = ap.parse_args()
     site = a.site_url.rstrip('/')
     tmp = tempfile.mkdtemp(prefix='verify-site-')
+    home = os.path.join(tmp, 'gnupg')
+    os.mkdir(home, 0o700)
+    try:
+        return check_site(a, site, tmp, home)
+    finally:
+        subprocess.run(['gpgconf', '--homedir', home, '--kill', 'all'], capture_output=True)
+
+
+def check_site(a, site, tmp, home):
     keyring = os.path.join(tmp, 'key.gpg')
-    subprocess.run(['gpg', '--batch', '--yes', '--dearmor', '--output', keyring, a.public_key], check=True)
+    if gpg_out(home, '--yes', '--dearmor', '--output', keyring, a.public_key).returncode != 0:
+        raise RuntimeError(f'gpg could not read {a.public_key}')
 
     want_inrelease = want_repomd = None
     if a.expect:
@@ -91,6 +108,10 @@ def main():
             return finish()
         time.sleep(10)
 
+    with open(a.public_key, 'rb') as f:
+        if curl_get(f'{site}/liberation-data.asc') != f.read():
+            fail('liberation-data.asc is not the public key')
+
     # apt
     p = os.path.join(tmp, 'InRelease')
     open(p, 'wb').write(inrelease)
@@ -102,7 +123,7 @@ def main():
     open(rs, 'wb').write(curl_get(f'{site}/deb/dists/stable/Release.gpg'))
     if not gpgv(keyring, rs, rp):
         fail('Release.gpg does not verify Release')
-    signed = subprocess.run(['gpg', '--batch', '--decrypt', p], capture_output=True).stdout.decode()
+    signed = gpg_out(home, '--decrypt', p).stdout.decode()
     if signed.strip() != release.decode().strip():
         fail('InRelease and Release differ')
     entries = re.findall(r'^ ([0-9a-f]{64})\s+(\d+)\s+(\S+)$', signed.split('SHA256:', 1)[-1], re.M)
@@ -133,13 +154,18 @@ def main():
         fail('repomd.xml.asc does not verify repomd.xml')
     ns = {'r': 'http://linux.duke.edu/metadata/repo', 'c': 'http://linux.duke.edu/metadata/common'}
     root = ET.fromstring(repomd)
-    prim = root.find("r:data[@type='primary']", ns)
-    href = prim.find('r:location', ns).get('href')
-    want = prim.find('r:checksum', ns).text
-    body = curl_get(f'{site}/rpm/{href}')
-    if hashlib.new(prim.find('r:checksum', ns).get('type'), body).hexdigest() != want:
-        fail('primary.xml doesn\'t match repomd.xml')
-    primary = ET.fromstring(gzip.decompress(body) if href.endswith('.gz') else body)
+    primary = None
+    for data in root.findall('r:data', ns):
+        kind, href = data.get('type'), data.find('r:location', ns).get('href')
+        checksum = data.find('r:checksum', ns)
+        body = curl_get(f'{site}/rpm/{href}')
+        if hashlib.new(checksum.get('type'), body).hexdigest() != checksum.text:
+            fail(f'{kind} doesn\'t match repomd.xml')
+        if kind == 'primary':
+            primary = ET.fromstring(gzip.decompress(body) if href.endswith('.gz') else body)
+    if primary is None:
+        fail('repomd.xml lists no primary')
+        return finish()
     for pkg in primary.findall('c:package', ns):
         loc = pkg.find('c:location', ns)
         base = loc.get('{http://www.w3.org/XML/1998/namespace}base') or loc.get('xml:base') or f'{site}/rpm/'

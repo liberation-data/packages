@@ -275,7 +275,11 @@ def rpm_query(path, fmt):
 
 
 def inspect_rpm(path, product, version, label):
-    name, ver, rel, arch = rpm_query(path, '%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n').splitlines()
+    # rpm prints header strings as they are: a crafted one with a line break must be a Check, not a traceback.
+    fields = rpm_query(path, '%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n').split('\n')
+    if len(fields) != 5 or fields[4]:
+        raise Check(f'{label}: a name, version, release or architecture holds a line break')
+    name, ver, rel, arch = fields[:4]
     if name != product['package']:
         raise Check(f'{label}: package name {name!r} is not {product["package"]}')
     if ver != version:

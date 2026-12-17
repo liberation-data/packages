@@ -263,7 +263,7 @@ Cloudflare token.
 ```sh
 test/e2e.sh <empty folder>                # containers: podman or docker
 test/signing-key-test.sh <empty folder>   # the key script, with a stub gh and a throwaway HOME
-python3 -I test/publish_test.py           # publish.py's digest, marker and rpm header checks, no tools needed
+python3 -I test/publish_test.py           # publish.py's checks and release choice, no tools needed
 ```
 
 **`test/e2e.sh`** builds dummy releases in a container with the publish runner's tools, signs them with a throwaway

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/publish.py's checks that need no packaging tools: the digest check on every download, the
-installed-by-package marker and the rpm header checks. (test/e2e.sh drives the rest with real packages.)
+installed-by-package marker, the rpm header checks, which releases a run picks (and when a dispatched one fails it), and
+products.toml's checks. (test/e2e.sh drives the rest with real packages.)
 
   python3 -I test/publish_test.py
 """
+import contextlib
 import hashlib
 import importlib.util
+import io
 import os
 import shutil
 import tempfile
@@ -27,6 +30,15 @@ class Source:
         self.fetches += 1
         with open(dest, 'wb') as f:
             f.write(self.data)
+
+
+def assert_dies(test, why, fn, *args):
+    """fn(*args) stops the run (publish.die), saying `why`."""
+    with test.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            fn(*args)
+        finally:
+            test.assertIn(why, err.getvalue())
 
 
 class Download(unittest.TestCase):
@@ -104,6 +116,85 @@ class InspectRpm(unittest.TestCase):
     def test_no_header_digest_is_a_check(self):
         with self.assertRaisesRegex(publish.Check, 'no SHA256 header digest'):
             self.inspect(identity='(none) (none)')
+
+    def test_line_break_in_a_header_field_is_a_check(self):
+        # rpm prints header strings as they are, and a crafted header may hold a line break.
+        with self.assertRaisesRegex(publish.Check, 'line break'):
+            self.inspect(release='1\n\n2')
+
+
+class SelectReleases(unittest.TestCase):
+    """Which releases a run picks, and when the release a dispatch names makes the run fail; downloads and package
+    checks stubbed (a release whose rpm asset is named 'bad' fails its check)."""
+
+    def setUp(self):
+        stubs = {'download': lambda source, asset, cache, label: asset['url'],
+                 'inspect_deb': lambda path, product, version, label: None,
+                 'inspect_rpm': self.inspect_rpm}
+        for name, fn in stubs.items():
+            self.addCleanup(setattr, publish, name, getattr(publish, name))
+            setattr(publish, name, fn)
+
+    @staticmethod
+    def inspect_rpm(path, product, version, label):
+        if path == 'bad':
+            raise publish.Check(f'{label}: bad')
+        return {}
+
+    def select(self, releases, require_tag=None, exclude=()):
+        product = {'package': 'app', 'repo': 'o/app', 'deb_asset': 'a.deb', 'rpm_asset': 'a.rpm',
+                   'exclude': set(exclude)}
+        source = type('S', (), {'releases': lambda self, repo: releases})()
+        require = {'package': 'app', 'repo': 'o/app', 'tag': require_tag} if require_tag else None
+        return [c[0] for c in publish.select_releases({'keep': 2}, product, source, 'cache', require)]
+
+    @staticmethod
+    def rel(tag, full=True, rpm='ok'):
+        return {'tag': tag, 'full': full, 'assets': {'a.deb': {'url': 'deb'}, 'a.rpm': {'url': rpm}}}
+
+    def test_newest_full_passing_releases_by_version_not_string(self):
+        releases = [self.rel('v0.9.0'), self.rel('v0.10.0'), self.rel('v0.11.0', rpm='bad'), self.rel('v1.0.0', full=False),
+                    self.rel('v0.10.1-rc1'), self.rel('v0.8.0')]
+        self.assertEqual(self.select(releases, exclude=['v0.9.0']), ['v0.10.0', 'v0.8.0'])
+
+    def test_required_release_refusals_fail_the_run(self):
+        for releases, tag, exclude, why in (
+                ([self.rel('v1.0.0', full=False)], 'v1.0.0', (), 'no full release'),
+                ([self.rel('v1.0.0')], 'v1.0.0', ['v1.0.0'], 'excluded'),
+                ([self.rel('v1.0.0', rpm='bad')], 'v1.0.0', (), 'bad'),
+                ([self.rel('v1.0.0'), self.rel('v1.1.0'), self.rel('v1.2.0')], 'v1.0.0', (), 'not among the 2 newest')):
+            with self.subTest(why=why):
+                assert_dies(self, why, self.select, releases, tag, exclude)
+
+
+class LoadConfig(unittest.TestCase):
+    """products.toml refusals: above all, a repo outside `owner`, which the apt redirects and xml:base assume."""
+
+    good = ('owner = "o"\npackages_repo = "packages"\nkeep = 3\n[[product]]\npackage = "app"\nrepo = "o/app"\n'
+            'deb_asset = "app.deb"\nrpm_asset = "app.rpm"\n')
+
+    def load(self, text):
+        with tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        return publish.load_config(f.name)
+
+    def test_good(self):
+        self.assertEqual(self.load(self.good)['products'][0]['repo'], 'o/app')
+
+    def test_refusals(self):
+        twice = self.good + self.good.split('\n', 3)[3].replace('"app"', '"app2"')
+        for text, why in (
+                (self.good.replace('repo = "o/app"', 'repo = "other/app"'), 'must be o/<name>'),
+                (self.good.replace('repo = "o/app"', 'repo = "o/app/x"'), 'must be o/<name>'),
+                (self.good.replace('"app.deb"', '"../app.deb"'), 'asset name'),
+                (self.good.replace('"app.rpm"', '"app.deb"'), 'must end'),
+                (self.good.replace('"app"', '"App"', 1), 'not a valid package name'),
+                (self.good.replace('keep = 3', 'keep = 0'), 'keep must be'),
+                (self.good + 'exclude = ["1.0.0"]\n', 'exclude must be'),
+                (twice, 'listed once')):
+            with self.subTest(why=why):
+                assert_dies(self, why, self.load, text)
 
 
 if __name__ == '__main__':

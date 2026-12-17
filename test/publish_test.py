@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/publish.py's checks that need no packaging tools: the digest check on every download and the
-installed-by-package marker. (test/e2e.sh drives the rest with real packages.)
+"""Unit tests for scripts/publish.py's checks that need no packaging tools: the digest check on every download, the
+installed-by-package marker and the rpm header checks. (test/e2e.sh drives the rest with real packages.)
 
   python3 -I test/publish_test.py
 """
@@ -79,6 +79,31 @@ class Marker(unittest.TestCase):
                 ('manager=dnf\njunk', 'dnf', 'not key=value')):
             with self.subTest(text=text), self.assertRaisesRegex(publish.Check, why):
                 self.check(text, manager)
+
+
+class InspectRpm(unittest.TestCase):
+    """inspect_rpm's header checks, with rpm's answers stubbed: each must be a Check (the release is skipped), never a
+    die or a traceback later, when signing, that would stop every product's publish."""
+
+    def inspect(self, release='1', obsoletes='', identity='a' * 64 + ' ' + 'b' * 64):
+        answers = {'%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n': f'app\n1.0.0\n{release}\nx86_64\n',
+                   '[%{OBSOLETENAME}\\n]': obsoletes, '%{SHA256HEADER} %{PAYLOADDIGEST}': identity}
+        real = publish.rpm_query
+        publish.rpm_query = lambda path, fmt: answers[fmt]
+        self.addCleanup(setattr, publish, 'rpm_query', real)
+        return publish.inspect_rpm('x.rpm', {'package': 'app'}, '1.0.0', 'x')
+
+    def test_release_that_makes_an_unusable_asset_name_is_a_check(self):
+        with self.assertRaisesRegex(publish.Check, 'not a usable asset name'):
+            self.inspect(release='1+git~x')
+
+    def test_obsoleting_another_package_is_a_check(self):
+        with self.assertRaisesRegex(publish.Check, 'obsoletes other-product'):
+            self.inspect(obsoletes='app\nother-product\n')
+
+    def test_no_header_digest_is_a_check(self):
+        with self.assertRaisesRegex(publish.Check, 'no SHA256 header digest'):
+            self.inspect(identity='(none) (none)')
 
 
 if __name__ == '__main__':

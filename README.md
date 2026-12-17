@@ -78,6 +78,8 @@ product in [`products.toml`](products.toml):
 1. Find the product's newest three full releases (`vX.Y.Z`, not drafts or pre-releases, not `exclude`d).
 2. Download each release's `.deb` and `.rpm` and check them against the digests GitHub gives.
 3. Check each package's name, version and architecture, and the [installed-by-package marker](#installed-by-package-packaged-apps-dont-update-themselves).
+   An `.rpm` may not obsolete any other package: dnf would install it in place of that package on every machine with
+   this repository, including machines that never installed this product.
 4. Sign each new `.rpm` once (a signed copy already attached is checked and reused, never signed again).
 5. Rebuild and sign the indexes.
 6. Deploy to Cloudflare Pages: one atomic switch, so `InRelease` and `Packages` never disagree.
@@ -261,7 +263,7 @@ Cloudflare token.
 ```sh
 test/e2e.sh <empty folder>                # containers: podman or docker
 test/signing-key-test.sh <empty folder>   # the key script, with a stub gh and a throwaway HOME
-python3 -I test/publish_test.py           # publish.py's digest and marker checks, no tools needed
+python3 -I test/publish_test.py           # publish.py's digest, marker and rpm header checks, no tools needed
 ```
 
 **`test/e2e.sh`** builds dummy releases in a container with the publish runner's tools, signs them with a throwaway

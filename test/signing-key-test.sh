@@ -5,7 +5,7 @@
 # Tests scripts/new-signing-key.sh with a stub gh, in a throwaway HOME and a copy of the scripts: no real key, no real
 # GitHub. Checks that the private key reaches only gh's stdin, never a command line or the output; that the backups
 # decrypt; that the public key is written and the temporary GNUPGHOME is gone; and that it refuses to run twice or to
-# put a backup inside the repository.
+# put a backup inside the repository; and that a passphrase typed at a terminal is kept as typed.
 #
 #   test/signing-key-test.sh <empty work folder>
 set -euo pipefail
@@ -76,5 +76,29 @@ check "a repository without a publish environment is refused before any key is m
 run_script --help > "$work/help.txt" 2>&1
 check "--help prints the header and no code" 'grep -q "^# Needs gpg" "$work/help.txt" && ! grep -q -e "^set " -e "^repo=" "$work/help.txt"'
 check "no temporary GNUPGHOME is left by the refused runs" '[ -z "$(ls -A "$work/tmp")" ]'
+
+# At a terminal (a pty, from Python), the passphrase is kept exactly as typed, spaces at its ends included.
+spaced='  spaced passphrase here  '
+mkdir -p "$work/backup-tty"
+printf '%s\n%s\n' "$spaced" "$spaced" | python3 -I -c '
+import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+os.write(fd, sys.stdin.buffer.read())
+while True:
+    try:
+        b = os.read(fd, 4096)
+    except OSError:
+        break
+    if not b:
+        break
+    sys.stdout.buffer.write(b)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))' \
+  env -i HOME="$work/home" PATH="$work/bin:/usr/local/bin:/usr/bin:/bin" TMPDIR="$work/tmp" GH_STUB="$work/gh" \
+  LANG=C.UTF-8 bash "$work/repo/scripts/new-signing-key.sh" --backup-dir "$work/backup-tty" > "$work/out6.txt" 2>&1 \
+  && rc6=0 || rc6=$?
+fpr6=$(sed -n 's/^Fingerprint: //p' "$work/out6.txt" | tr -d '\r')
+check "at a terminal, the backup decrypts with the passphrase as typed" '[ "$rc6" = 0 ] && gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$work/backup-tty/liberation-data-packages-$fpr6.secret.asc.gpg" 3< <(printf "%s\n" "$spaced") 2>/dev/null | grep -q "BEGIN PGP PRIVATE KEY BLOCK"'
 
 if [ "$fails" = 0 ]; then echo "All signing-key checks passed."; else echo "$fails check(s) failed"; exit 1; fi

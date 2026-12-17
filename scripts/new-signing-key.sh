@@ -56,8 +56,8 @@ gh api "repos/$repo/environments/$env_name" >/dev/null 2>&1 \
 
 # The passphrase for the backup: asked before the key exists, so a typo costs nothing.
 if [ -t 0 ]; then
-  read -r -s -p 'Passphrase for the encrypted backup: ' pass1; echo >&2
-  read -r -s -p 'Again: ' pass2; echo >&2
+  IFS= read -r -s -p 'Passphrase for the encrypted backup: ' pass1; echo >&2
+  IFS= read -r -s -p 'Again: ' pass2; echo >&2
 else
   IFS= read -r pass1; pass2=$pass1
 fi

@@ -2,13 +2,15 @@
 # Builds the dummy product's packages for test/e2e.sh, the way the real ones are laid out: the app under a folder of
 # /opt whose name has a space, and the installed-by-package marker in /usr/share/<package>/.
 #
-#   build-dummy.sh <release folder> <version> [--no-marker]
-# writes <release folder>/ld-selftest-linux-amd64.deb and ld-selftest-linux-x86_64.rpm. Needs dpkg-deb and rpmbuild.
+#   build-dummy.sh <release folder> <version> [--no-marker | --obsoletes]
+# (--obsoletes: the .rpm obsoletes another package, which publish.py must refuse) writes <release folder>/ld-selftest-linux-amd64.deb and ld-selftest-linux-x86_64.rpm. Needs dpkg-deb and rpmbuild.
 set -euo pipefail
-out=${1:?usage: build-dummy.sh <release folder> <version> [--no-marker]}
+out=${1:?usage: build-dummy.sh <release folder> <version> [--no-marker | --obsoletes]}
 version=${2:?version}
 marker=yes
 [ "${3:-}" = --no-marker ] && marker=no
+obsoletes=no
+[ "${3:-}" = --obsoletes ] && obsoletes=yes
 pkg=ld-selftest
 prefix='/opt/LD Selftest'
 mkdir -p "$out"
@@ -45,6 +47,7 @@ mkdir -p "$top/SPECS"
   echo "Summary: Package repository self-test"
   echo "License: Apache-2.0"
   echo "BuildArch: x86_64"
+  [ $obsoletes = no ] || echo "Obsoletes: other-product"
   echo "%description"
   echo "A dummy package for the package repository's end-to-end test."
   echo "%install"

@@ -10,8 +10,8 @@ For each release:
 - Downloads its .deb and .rpm (named in products.toml), checks each against the digest GitHub's API gives for it,
   checks the package's own name, version (the tag's) and architecture, and the installed-by-package marker:
   /usr/share/<package>/installed-by-package with manager=apt (deb) or manager=dnf (rpm), package=<package> and a
-  prefix= that the package installs under. A release that fails a check is skipped with a warning, unless it is the one
-  --require names, which fails the run.
+  prefix= that the package installs under; and that the .rpm obsoletes no other package. A release that fails a check
+  is skipped with a warning, unless it is the one --require names, which fails the run.
 - rpm: signs a copy once and attaches it to this repository's release <package>-v<version>. A later run finds it
   there, checks it is signed by the key and is the same package (header and payload digests), and uses it as it is:
   it is never signed again (a new signature would change its bytes).
@@ -282,6 +282,16 @@ def inspect_rpm(path, product, version, label):
         raise Check(f'{label}: version {ver!r} is not the tag\'s {version}')
     if arch not in ('x86_64', 'noarch'):
         raise Check(f'{label}: architecture {arch!r} is not x86_64')
+    # Checked here, not when signing, so a bad release is skipped rather than stopping every product's publish.
+    file_name = f'{name}-{ver}-{rel}.{arch}.rpm'
+    if not NAME.match(file_name):
+        raise Check(f'{label}: {file_name!r} is not a usable asset name (release {rel!r})')
+    # dnf upgrade installs a repository package that obsoletes an installed one, on every machine with this repository:
+    # so one product could replace another product, or a system package, where it was never installed.
+    obsoletes = [o for o in rpm_query(path, '[%{OBSOLETENAME}\\n]').splitlines() if o and o != name]
+    if obsoletes:
+        raise Check(f'{label}: it obsoletes {", ".join(obsoletes)}; a package here may obsolete only itself')
+    identity = rpm_identity(path)
     paths = out(['rpm', '-qlp', '--nosignature', '--nodigest', path]).splitlines()
     marker_path = f'/usr/share/{product["package"]}/installed-by-package'
     if marker_path not in paths:
@@ -292,7 +302,7 @@ def inspect_rpm(path, product, version, label):
     r2c.stdout.close()
     r2c.wait()
     check_marker(parse_marker(marker, label), 'dnf', product['package'], paths, label)
-    return {'name': name, 'version': ver, 'release': rel, 'arch': arch}
+    return {'name': name, 'version': ver, 'release': rel, 'arch': arch, 'file': file_name, 'identity': identity}
 
 
 def rpm_identity(path):
@@ -376,15 +386,13 @@ def signed_rpm(cfg, product, tag, rpm, info, source, cache, work, rpmdb, fpr):
     """The release's signed rpm: the one already attached to this repository's release, else a new one, attached."""
     repo = f'{cfg["owner"]}/{cfg["packages_repo"]}'
     rtag = f'{product["package"]}-{tag}'
-    name = f'{info["name"]}-{info["version"]}-{info["release"]}.{info["arch"]}.rpm'
-    if not NAME.match(name):
-        die(f'{name}: not a usable asset name')
+    name = info['file']
     existing = source.signed_asset(repo, rtag, name)
     if existing:
         path = download(source, existing, cache, f'{repo} {rtag} {name}')
         if not rpm_signed_by_key(path, rpmdb):
             die(f'{repo} {rtag} {name} is not signed by the key: remove that asset by hand after checking it')
-        if rpm_identity(path) != rpm_identity(rpm):
+        if rpm_identity(path) != info['identity']:
             die(f'{repo} {rtag} {name} is not the same package as {product["repo"]} {tag}\'s')
         note(f'{product["package"]} {tag}: signed rpm already on {repo} {rtag}')
         return rtag, name, path
@@ -394,7 +402,7 @@ def signed_rpm(cfg, product, tag, rpm, info, source, cache, work, rpmdb, fpr):
     run(['rpmsign', '--define', f'__gpg {shutil.which("gpg")}', '--define', f'_gpg_name {fpr}',
          '--define', '_gpg_digest_algo sha512', '--addsign', path],
         stdout=subprocess.DEVNULL)
-    if not rpm_signed_by_key(path, rpmdb) or rpm_identity(path) != rpm_identity(rpm):
+    if not rpm_signed_by_key(path, rpmdb) or rpm_identity(path) != info['identity']:
         die(f'{name}: signing didn\'t give a package signed by the key with the same contents')
     source.attach(repo, rtag, path, f'{product["package"]} {tag[1:]} (signed rpm)')
     note(f'{product["package"]} {tag}: signed rpm attached to {repo} {rtag}')

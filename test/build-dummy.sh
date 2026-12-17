@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Builds the dummy product's packages for test/e2e.sh, the way the real ones are laid out: the app under a folder of
+# /opt whose name has a space, and the installed-by-package marker in /usr/share/<package>/.
+#
+#   build-dummy.sh <release folder> <version> [--no-marker]
+# writes <release folder>/ld-selftest-linux-amd64.deb and ld-selftest-linux-x86_64.rpm. Needs dpkg-deb and rpmbuild.
+set -euo pipefail
+out=${1:?usage: build-dummy.sh <release folder> <version> [--no-marker]}
+version=${2:?version}
+marker=yes
+[ "${3:-}" = --no-marker ] && marker=no
+pkg=ld-selftest
+prefix='/opt/LD Selftest'
+mkdir -p "$out"
+scratch=$(mktemp -d)
+
+# .deb
+root=$scratch/deb
+mkdir -p "$root/DEBIAN" "$root$prefix"
+printf '%s\n' "$version" > "$root$prefix/VERSION"
+if [ $marker = yes ]; then
+  mkdir -p "$root/usr/share/$pkg"
+  printf 'manager=apt\npackage=%s\nprefix=%s\nsetup=https://packages.liberation-data.com\n' "$pkg" "$prefix" \
+    > "$root/usr/share/$pkg/installed-by-package"
+fi
+cat > "$root/DEBIAN/control" <<CONTROL
+Package: $pkg
+Version: $version
+Architecture: amd64
+Maintainer: Package repository self-test <packages@liberation-data.com>
+Description: Package repository self-test
+ A dummy package for the package repository's end-to-end test.
+CONTROL
+dpkg-deb --root-owner-group --build "$root" "$out/$pkg-linux-amd64.deb" >/dev/null
+
+# .rpm
+top=$scratch/rpm
+mkdir -p "$top/SPECS"
+{
+  echo "%global debug_package %{nil}"
+  echo "%global __os_install_post %{nil}"
+  echo "Name: $pkg"
+  echo "Version: $version"
+  echo "Release: 1"
+  echo "Summary: Package repository self-test"
+  echo "License: Apache-2.0"
+  echo "BuildArch: x86_64"
+  echo "%description"
+  echo "A dummy package for the package repository's end-to-end test."
+  echo "%install"
+  echo "mkdir -p \"%{buildroot}$prefix\""
+  echo "echo $version > \"%{buildroot}$prefix/VERSION\""
+  if [ $marker = yes ]; then
+    echo "mkdir -p %{buildroot}/usr/share/$pkg"
+    # shellcheck disable=SC2028  # the \n are for the spec's printf
+    echo "printf 'manager=dnf\\npackage=$pkg\\nprefix=$prefix\\nsetup=https://packages.liberation-data.com\\n' > %{buildroot}/usr/share/$pkg/installed-by-package"
+  fi
+  echo "%files"
+  echo "\"$prefix\""
+  [ $marker = yes ] && echo "/usr/share/$pkg"
+  true
+} > "$top/SPECS/$pkg.spec"
+rpmbuild --quiet -bb --define "_topdir $top" "$top/SPECS/$pkg.spec"
+cp "$top/RPMS/x86_64/$pkg-$version-1.x86_64.rpm" "$out/$pkg-linux-x86_64.rpm"
+echo "Built $pkg $version in $out"

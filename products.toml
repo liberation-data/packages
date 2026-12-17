@@ -1,0 +1,38 @@
+# The products this repository carries: the allowlist. A release is published only for a product listed here, and
+# only from the repository listed for it. Each publish rebuilds the dnf and apt indexes from every product below, so
+# adding, removing or changing a product here takes effect at the next publish.
+#
+# - package:   the package's own name (in the .deb and the .rpm), and the folder of its installed-by-package marker,
+#              /usr/share/<package>/installed-by-package.
+# - repo:      the GitHub repository whose full releases (vX.Y.Z, not drafts or pre-releases) carry the packages. Must be
+#              under `owner`: the apt redirects (_redirects) send /deb/pool/<repo name>/<tag>/<file> to it.
+# - deb_asset, rpm_asset: the release assets' names, exactly.
+# - exclude:   tags never to publish (a pulled release). The releases themselves are left as they are.
+
+owner = "liberation-data"
+packages_repo = "packages"   # this repository: signed .rpm files are attached to its releases, <package>-v<version>
+keep = 3                     # full releases kept in the indexes per product, newest first (rollback: dnf downgrade, apt install pkg=version)
+
+[[product]]
+package = "fornax-studio"
+repo = "liberation-data/fornax-studio"
+deb_asset = "fornax-studio-linux-amd64.deb"
+rpm_asset = "fornax-studio-linux-x86_64.rpm"
+exclude = []
+
+[[product]]
+package = "drivine-studio"
+repo = "liberation-data/drivine-studio"
+deb_asset = "drivine-studio-linux-amd64.deb"
+rpm_asset = "drivine-studio-linux-x86_64.rpm"
+exclude = []
+
+# Liberation Mail: its installers will be assets of liberation-data/mail's own releases (release builds: mail#17). No
+# release has them yet, so the indexes list none until one does. The asset names follow the other products'; change
+# them here if mail#17 names them differently.
+[[product]]
+package = "liberation-mail"
+repo = "liberation-data/mail"
+deb_asset = "liberation-mail-linux-amd64.deb"
+rpm_asset = "liberation-mail-linux-x86_64.rpm"
+exclude = []

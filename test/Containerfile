@@ -1,0 +1,6 @@
+# The tools the publish workflow installs on its runner (ubuntu-24.04), for test/e2e.sh's builder container.
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      python3 gnupg gpgv curl ca-certificates rpm rpm2cpio cpio createrepo-c apt-utils dpkg-dev \
+ && apt-get clean

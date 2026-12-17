@@ -1,0 +1,38 @@
+# The end-to-end test (test/e2e.sh: Fedora and Ubuntu clients against stand-ins for the site, github.com and its asset
+# host) and the signing-key script's test (stub gh), on every pull request and on main.
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint
+        run: |
+          shellcheck scripts/*.sh test/*.sh
+          python3 -m py_compile scripts/*.py test/*.py
+          python3 -I -c 'import tomllib; tomllib.load(open("products.toml", "rb")); tomllib.load(open("test/products.toml", "rb"))'
+
+      - name: Signing-key script
+        run: test/signing-key-test.sh "$RUNNER_TEMP/signing-key"
+
+      - name: End to end (containers)
+        env:
+          CONTAINER_RUNTIME: docker
+        run: test/e2e.sh "$RUNNER_TEMP/e2e"

@@ -1,0 +1,4 @@
+# The indexes change at every publish: clients revalidate each time (ETag / If-Modified-Since still answer 304).
+/*
+  Cache-Control: no-cache
+  X-Content-Type-Options: nosniff

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Liberation Data packages</title>
+<style>
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; color: #1d1d1f; }
+  h1 { font-size: 1.6rem; margin-bottom: .25rem; }
+  h2 { font-size: 1.15rem; margin-top: 2rem; }
+  pre { background: #f5f5f7; padding: .75rem 1rem; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
+  code { font: 14px ui-monospace, monospace; }
+  table { border-collapse: collapse; } td { padding: .2rem 1.25rem .2rem 0; }
+  @media (prefers-color-scheme: dark) { body { background: #1d1d1f; color: #f5f5f7; } pre { background: #2c2c2e; } }
+</style>
+</head>
+<body>
+<h1>Liberation Data packages</h1>
+<p>Signed dnf and apt repositories for Fornax4j Studio, Drivine Studio and Liberation Mail. Add one once, and <code>dnf upgrade</code> or <code>apt upgrade</code> keeps them up to date.</p>
+
+<h2>Fedora, RHEL and other dnf systems</h2>
+<pre><code>sudo curl -fsSLo /etc/yum.repos.d/liberation-data.repo @SITE_URL_HTML@/liberation-data.repo &amp;&amp; sudo dnf install fornax-studio</code></pre>
+
+<h2>Ubuntu, Debian</h2>
+<pre><code>sudo curl -fsSLo /etc/apt/keyrings/liberation-data.asc @SITE_URL_HTML@/liberation-data.asc &amp;&amp; sudo curl -fsSLo /etc/apt/sources.list.d/liberation-data.sources @SITE_URL_HTML@/liberation-data.sources &amp;&amp; sudo apt update &amp;&amp; sudo apt install fornax-studio</code></pre>
+<p>For Drivine Studio or Liberation Mail, install <code>drivine-studio</code> or <code>liberation-mail</code> instead, or as well.</p>
+
+<h2>The signing key</h2>
+<p><a href="liberation-data.asc">liberation-data.asc</a>, fingerprint <code>@FINGERPRINT@</code>. dnf shows it when it first imports the key; check it there, or with <code>gpg --show-keys liberation-data.asc</code>.</p>
+
+<h2>Earlier versions</h2>
+<p>The last three releases of each stay in the repositories: <code>sudo dnf downgrade fornax-studio</code>, or <code>sudo apt install fornax-studio=0.4.2</code>.</p>
+<table>
+@PACKAGES@</table>
+
+<h2>Removing the repository</h2>
+<pre><code>sudo rm /etc/yum.repos.d/liberation-data.repo
+sudo rm /etc/apt/sources.list.d/liberation-data.sources /etc/apt/keyrings/liberation-data.asc</code></pre>
+</body>
+</html>

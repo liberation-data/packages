@@ -1,0 +1,156 @@
+# Publishes packages.liberation-data.com: rebuilds the signed dnf and apt indexes for every product in products.toml
+# and deploys them to Cloudflare Pages. The packages stay on GitHub Releases.
+#
+# - A product's release workflow sends a repository_dispatch, event type publish-packages, payload
+#   {repo, tag, package} (README: "Publishing a release"), once the release is a full release. That release must make
+#   it into the indexes, or the run fails.
+# - By hand (Actions > Publish > Run workflow): with repo, tag and package, the same; with none, a rebuild (after a
+#   change to products.toml, say).
+#
+# Two jobs, so no step runs with both secrets: `build` has the signing key and makes the site (and attaches each new
+# signed .rpm to this repository's release <package>-v<version>); `deploy` has the Cloudflare token, deploys the site
+# and then checks it from outside. Both run in the `publish` environment, which only `main` may use. One run at a time:
+# a run that a newer one replaces while waiting loses nothing, since every run rebuilds every product.
+name: Publish
+
+on:
+  repository_dispatch:
+    types: [publish-packages]
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: The product's repository, e.g. liberation-data/fornax-studio (empty for a rebuild)
+        required: false
+      tag:
+        description: Its release tag, e.g. v0.4.4 (empty for a rebuild)
+        required: false
+      package:
+        description: Its package name, e.g. fornax-studio (empty for a rebuild)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-packages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the indexes
+    runs-on: ubuntu-24.04
+    environment: publish
+    timeout-minutes: 60
+    permissions:
+      contents: write  # attach signed .rpm files to this repository's releases
+    env:
+      REQ_REPO: ${{ github.event.client_payload.repo || inputs.repo }}
+      REQ_TAG: ${{ github.event.client_payload.tag || inputs.tag }}
+      REQ_PACKAGE: ${{ github.event.client_payload.package || inputs.package }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The release to publish
+        run: |
+          set -euo pipefail
+          if [ -z "$REQ_REPO$REQ_TAG$REQ_PACKAGE" ] && [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "A rebuild of every product."; exit 0
+          fi
+          [[ "$REQ_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::repo isn't owner/name"; exit 1; }
+          [[ "$REQ_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag isn't vX.Y.Z"; exit 1; }
+          [[ "$REQ_PACKAGE" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::package isn't a package name"; exit 1; }
+          echo "REQUIRE=$REQ_PACKAGE=$REQ_REPO@$REQ_TAG" >> "$GITHUB_ENV"
+          echo "Publishing $REQ_PACKAGE $REQ_TAG from $REQ_REPO."
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+            rpm rpm2cpio cpio createrepo-c apt-utils dpkg-dev gnupg
+
+      # Packages already downloaded, by sha256: each is checked against its release's digest before it is used.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: work/cache
+          key: packages-${{ github.run_id }}
+          restore-keys: packages-
+
+      - name: The signing key
+        env:
+          SIGNING_KEY: ${{ secrets.PACKAGES_SIGNING_KEY }}
+          SIGNING_FPR: ${{ vars.PACKAGES_SIGNING_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          [ -n "$SIGNING_KEY" ] || { echo "::error::PACKAGES_SIGNING_KEY isn't set in the publish environment"; exit 1; }
+          [[ "$SIGNING_FPR" =~ ^[0-9A-F]{40}$ ]] || { echo "::error::PACKAGES_SIGNING_FINGERPRINT isn't a fingerprint"; exit 1; }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --quiet --import
+          gpg --batch --with-colons --list-secret-keys "$SIGNING_FPR" | grep -q "^fpr:*$SIGNING_FPR:" \
+            || { echo "::error::the signing key isn't $SIGNING_FPR"; exit 1; }
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "SIGNING_FPR=$SIGNING_FPR" >> "$GITHUB_ENV"
+
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          python3 -I scripts/publish.py --config products.toml --out site --work work \
+            --key-fpr "$SIGNING_FPR" --public-key keys/liberation-data.asc ${REQUIRE:+--require "$REQUIRE"}
+          python3 -I -c 'import json; d = json.load(open("site/packages.json"))
+          print("| Package | Version |\n|---|---|")
+          for p in d["packages"]: print(f"| {p[\"package\"]} | {p[\"version\"]} |")' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Forget the key
+        if: always()
+        run: |
+          gpgconf --kill all || true
+          [ -z "${GNUPGHOME:-}" ] || rm -rf -- "$GNUPGHOME"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: site
+          path: site
+          retention-days: 14
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy and check
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: publish
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: site
+          path: site
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT: ${{ vars.PAGES_PROJECT }}
+        run: |
+          set -euo pipefail
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::CLOUDFLARE_API_TOKEN isn't set in the publish environment"; exit 1; }
+          [[ "$PAGES_PROJECT" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::PAGES_PROJECT isn't set"; exit 1; }
+          npx --yes wrangler@4.175.0 pages deploy site --project-name "$PAGES_PROJECT" --branch main \
+            --commit-hash "$GITHUB_SHA" --commit-message "Publish run $GITHUB_RUN_ID" --commit-dirty=true
+
+      - name: Check the site from outside
+        run: |
+          python3 -I scripts/verify-site.py --site-url https://packages.liberation-data.com \
+            --public-key keys/liberation-data.asc --expect site --wait 300

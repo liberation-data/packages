@@ -37,5 +37,6 @@ jobs:
 
       - name: End to end (containers)
         env:
-          CONTAINER_RUNTIME: docker
+          # Rootless podman, as locally: under docker the containers write /work as root and the test cannot change what they made.
+          CONTAINER_RUNTIME: podman
         run: test/e2e.sh "$RUNNER_TEMP/e2e"

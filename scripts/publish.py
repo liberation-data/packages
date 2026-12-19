@@ -920,8 +920,12 @@ def main():
         site_url = a.site_url or cfg['url']
         if not URL.match(site_url) or not URL.match(a.github):
             die(f'{site_url} and {a.github}: must be https://host[:port], no path')
-        sign_index_step(a.site, a.out, fpr,
-                        expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.site))
+        if a.source != 'github' and not a.source.startswith('local:'):
+            die('--source must be github or local:DIR')
+        source = LocalSource(a.source[6:]) if a.source.startswith('local:') else GitHubSource()
+        files = expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.site)
+        check_served(cfg, a.site, source, a.github, json.loads(files['packages.json'])['packages'])
+        sign_index_step(a.site, a.out, fpr, files)
         return
     if not URL.match(a.github):
         die(f'{a.github}: must be https://host[:port], no path')
@@ -952,11 +956,70 @@ def main():
         signed = sign_rpms_step(cfg, plan, source, work, cache, a.public_key, fpr)
         unsigned = tempfile.mkdtemp(dir=work, prefix='unsigned-site-')
         index_step(cfg, plan, signed, source, work, cache, unsigned, a.github, site_url, a.setup, a.public_key, fpr)
-        sign_index_step(unsigned, a.out, fpr,
-                        expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, unsigned))
+        files = expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, unsigned)
+        check_served(cfg, unsigned, source, a.github, json.loads(files['packages.json'])['packages'])
+        sign_index_step(unsigned, a.out, fpr, files)
 
 
 LISTING_KEYS = ('package', 'version', 'repo', 'deb', 'deb_sha256', 'rpm', 'rpm_sha256')
+
+
+def check_served(cfg, site, source, github, listing):
+    """What the key is about to vouch for, checked against GitHub by the keyed job itself rather than taken from the
+    unprivileged steps: every listed package is a full, not excluded release of a listed product (at most `keep` each),
+    its .deb and signed .rpm are the assets GitHub holds by digest, and the apt and dnf indexes name exactly those
+    packages and digests. listing: packages.json's entries, already shaped by listing_entry_ok."""
+    repo = f'{cfg["owner"]}/{cfg["packages_repo"]}'
+    by_package, expected_debs, expected_rpms, releases = {}, {}, {}, {}
+    for x in listing:
+        p = next(p for p in cfg['products'] if p['package'] == x['package'])
+        tag = 'v' + x['version']
+        by_package.setdefault(p['package'], set()).add(tag)
+        if p['repo'] not in releases:
+            releases[p['repo']] = {r['tag']: r for r in source.releases(p['repo'])}
+        r = releases[p['repo']].get(tag)
+        deb = r and r['assets'].get(p['deb_asset'])
+        if not (r and r['full'] and tag not in p['exclude'] and deb and deb.get('uploaded')
+                and deb.get('digest') == 'sha256:' + x['deb_sha256']):
+            die(f'{p["repo"]} {tag}: not a full release whose {p["deb_asset"]} is the listed one')
+        rtag, name = f'{p["package"]}-{tag}', x['rpm'].rsplit('/', 1)[1]
+        rpm = source.signed_asset(repo, rtag, name)
+        if not (rpm and rpm.get('digest') == 'sha256:' + x['rpm_sha256']):
+            die(f'{repo} {rtag} {name} is not the listed signed rpm')
+        repo_name = p['repo'].split('/')[1]
+        expected_debs[f'pool/{repo_name}/{tag}/{p["deb_asset"]}'] = (p['package'], x['version'], x['deb_sha256'])
+        expected_rpms[x['rpm_sha256']] = (p['package'], f'{cfg["packages_repo"]}/releases/download/{rtag}/{name}')
+    for package, tags in by_package.items():
+        if len(tags) > cfg['keep']:
+            die(f'{package}: {len(tags)} versions listed, more than keep = {cfg["keep"]}')
+    if len(expected_debs) != len(listing) or len(expected_rpms) != len(listing):
+        die('packages.json lists a package twice')
+    with open(os.path.join(site, 'deb', 'dists', 'stable', 'main', 'binary-amd64', 'Packages')) as f:
+        check_packages(f.read(), expected_debs)
+    check_primary(site, expected_rpms, f'{github}/{cfg["owner"]}/')
+
+
+def check_primary(site, expected, base):
+    """The dnf index names exactly the expected rpms: expected {sha256: (package, href)}, each served from base."""
+    ns = REPOMD_NS[0]
+    root = ET.parse(os.path.join(site, 'rpm', 'repodata', 'repomd.xml')).getroot()
+    hrefs = [d.find(ns + 'location').get('href') for d in root.findall(ns + 'data') if d.get('type') == 'primary']
+    if len(hrefs) != 1 or not INDEX_FILE.fullmatch('rpm/' + (hrefs[0] or '')):
+        die('repomd.xml does not list one primary metadata file of its own')
+    with open(os.path.join(site, 'rpm', hrefs[0]), 'rb') as f:
+        primary = ET.fromstring(gzip.decompress(f.read()))
+    common = '{http://linux.duke.edu/metadata/common}'
+    seen = set()
+    for pkg in primary.findall(common + 'package'):
+        cks, loc = pkg.find(common + 'checksum'), pkg.find(common + 'location')
+        digest = (cks.text or '').strip() if cks is not None and cks.get('type') == 'sha256' else None
+        want = expected.get(digest)
+        if (not want or digest in seen or pkg.findtext(common + 'name') != want[0] or loc is None
+                or loc.get('href') != want[1] or loc.get('{http://www.w3.org/XML/1998/namespace}base', base) != base):
+            die(f'the dnf index lists a package that is not a listed signed rpm: {pkg.findtext(common + "name")!r}')
+        seen.add(digest)
+    if seen != set(expected):
+        die('the dnf index leaves out a listed signed rpm')
 
 
 def listing_entry_ok(cfg, github, x):

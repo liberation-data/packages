@@ -109,13 +109,21 @@ the plan only for that choice:
   fresh one from only what it checked (the files it made itself, `repomd.xml` with the metadata files
   it lists by sha256, `Release` with the files it lists by sha256) and signs and uploads that. A check it forgets
   then leaves a file out of the site rather than letting it in.
+- Before signing, `sign-index` also checks with GitHub itself what the key is about to vouch for: each listed package
+  is a full, not excluded release of a listed product (at most `keep` each), its `.deb` and signed `.rpm` are the
+  assets GitHub holds by digest, and the apt and dnf indexes name exactly those packages and digests.
+- `deploy` publishes only the site `sign-index` built: `sign-index` records a hash over every path and file
+  (`scripts/site-hash.sh`), and `deploy` checks the site it downloaded against it before Cloudflare sees it.
+- `_headers` serves everything with `Content-Security-Policy: … sandbox` and no script source, so nothing served under
+  the site's name can run script, should a page ever get through.
 
 **What the split doesn't cover, on purpose.** The trust boundary is the key, not every parser:
 - The plan still chooses which releases pass. A check job taken over through a crafted package could name another
   full release of a listed product (one without the marker, say), and it would be signed and listed. That release is
-  still our own repository's, with GitHub's digest.
+  still our own repository's, with GitHub's digest, and `sign-index` checks it is a full release within `keep`.
 - The index job runs `createrepo_c` and `apt-ftparchive` over product packages. A parser exploit there could shape the
-  indexes `sign-index` then signs; `sign-index` checks the index files only against `Release`.
+  rest of the index metadata (dependencies, file lists); `sign-index` checks which packages and digests the indexes
+  name, not every field. apt and dnf still check each package's bytes against them.
 - `index` takes a signed `.rpm` on this repository's releases by its digest. Only `sign-rpms` and the maintainers
   attach files there, and dnf checks every rpm's own signature.
 

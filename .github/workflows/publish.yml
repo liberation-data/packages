@@ -196,6 +196,10 @@ jobs:
     runs-on: ubuntu-24.04
     environment: publish
     timeout-minutes: 15
+    # The hash of every file in the site it built: deploy publishes only a site with this hash, whatever else may be
+    # uploaded under the name "site" in this run.
+    outputs:
+      site-hash: ${{ steps.hash.outputs.site-hash }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -213,6 +217,8 @@ jobs:
         run: scripts/import-key.sh
 
       - name: Sign
+        env:
+          GH_TOKEN: ${{ github.token }}  # read-only: checks what it signs against the releases GitHub holds
         run: |
           set -euo pipefail
           slug=$(python3 -I -c 'import tomllib; print(tomllib.load(open("products.toml", "rb"))["site"]["slug"])')
@@ -222,6 +228,10 @@ jobs:
       - name: Forget the key
         if: always()
         run: scripts/forget-key.sh
+
+      - name: The site's hash
+        id: hash
+        run: echo "site-hash=$(scripts/site-hash.sh site)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
@@ -249,6 +259,14 @@ jobs:
         with:
           name: site
           path: site
+
+      - name: The site sign-index built
+        env:
+          WANT: ${{ needs.sign-index.outputs.site-hash }}
+        run: |
+          set -euo pipefail
+          got=$(scripts/site-hash.sh site)
+          [[ "$WANT" =~ ^[0-9a-f]{64}$ ]] && [ "$got" = "$WANT" ] || { echo "::error::the site is not the one sign-index built"; exit 1; }
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:

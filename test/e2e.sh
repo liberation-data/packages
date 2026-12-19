@@ -113,7 +113,7 @@ publish() {  # publish <site folder name> [--require ...]
       --public-key /work/keys/liberation-data.asc --key-fpr "$fpr" --plan "/work/$out.plan" --signed "/work/$out.signed" \
       --out "/work/$out.unsigned" --site-url "$site_url" \
     && pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
-    --site-url "$site_url" --github "$github" --site "/work/$out.unsigned" --out "/work/$out" --key-fpr "$fpr"
+    --site-url "$site_url" --github "$github" --source local:/work/gh --site "/work/$out.unsigned" --out "/work/$out" --key-fpr "$fpr"
 }
 mkdir -p "$work/build" "$work/gnupg-none" && chmod 700 "$work/gnupg-none"
 step "Publish (expect only v1.0.0)"
@@ -171,13 +171,13 @@ b env GNUPGHOME=/work/gnupg python3 -I /src/scripts/publish.py sign-rpms --confi
 check "sign-rpms refuses a plan whose rpm file name isn't the package's" '[ "$rc" != 0 ] && grep -q "rpm file name" "$work/p-file.log"'
 cp -r "$work/site-1" "$work/site-unsigned" && rm -f "$work/site-unsigned/rpm/repodata/repomd.xml.asc" \
   "$work/site-unsigned/deb/dists/stable/InRelease" "$work/site-unsigned/deb/dists/stable/Release.gpg"
-printf 'Package: evil\n' >> "$work/site-unsigned/deb/dists/stable/main/binary-amd64/Packages"
+printf 'x' >> "$work/site-unsigned/deb/dists/stable/main/binary-amd64/Packages.gz"
 pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
-    --site-url "$site_url" --github "$github" --site /work/site-unsigned --out /work/s-idx-signed --key-fpr "$fpr" > "$work/s-idx.log" 2>&1 && rc=0 || rc=$?
-check "sign-index refuses a site whose Packages isn't what Release lists" '[ "$rc" != 0 ] && grep -q "is not the file" "$work/s-idx.log"'
+    --site-url "$site_url" --github "$github" --source local:/work/gh --site /work/site-unsigned --out /work/s-idx-signed --key-fpr "$fpr" > "$work/s-idx.log" 2>&1 && rc=0 || rc=$?
+check "sign-index refuses a site whose Packages.gz isn't what Release lists" '[ "$rc" != 0 ] && grep -q "is not the file" "$work/s-idx.log"'
 check "sign-index signed nothing then" '[ ! -e "$work/s-idx-signed/deb/dists/stable/InRelease" ] && [ ! -e "$work/s-idx-signed/rpm/repodata/repomd.xml.asc" ]'
 pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
-    --site-url "$site_url" --github "$github" --site /work/site-1 --out /work/s-twice-signed --key-fpr "$fpr" > "$work/s-twice.log" 2>&1 && rc=0 || rc=$?
+    --site-url "$site_url" --github "$github" --source local:/work/gh --site /work/site-1 --out /work/s-twice-signed --key-fpr "$fpr" > "$work/s-twice.log" 2>&1 && rc=0 || rc=$?
 check "sign-index refuses a site already signed" '[ "$rc" != 0 ] && grep -q "signed already" "$work/s-twice.log"'
 unsigned_copy() {  # unsigned_copy <name>: site-1 without its signatures, as the index step hands it on
   cp -r "$work/site-1" "$work/$1" && rm -f "$work/$1/rpm/repodata/repomd.xml.asc" \
@@ -185,7 +185,7 @@ unsigned_copy() {  # unsigned_copy <name>: site-1 without its signatures, as the
 }
 sign_spoiled() {  # sign_spoiled <name>: sign-index on that copy, its output in $work/<name>.log
   pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
-    --site-url "$site_url" --github "$github" --site "/work/$1" --out "/work/$1-signed" --key-fpr "$fpr" > "$work/$1.log" 2>&1
+    --site-url "$site_url" --github "$github" --source local:/work/gh --site "/work/$1" --out "/work/$1-signed" --key-fpr "$fpr" > "$work/$1.log" 2>&1
 }
 unsigned_copy s-repo && sed -i 's/^gpgcheck=1$/gpgcheck=0/' "$work/s-repo/liberation-data.repo"
 sign_spoiled s-repo && rc=0 || rc=$?
@@ -208,6 +208,15 @@ check "sign-index refuses a repomd.xml a browser would run as a page" '[ "$rc" !
 unsigned_copy s-front && sed -i 's|/liberation-data.repo |/elsewhere.repo |' "$work/s-front/index.html"
 sign_spoiled s-front && rc=0 || rc=$?
 check "sign-index refuses a front page that isn't the template's" '[ "$rc" != 0 ] && grep -q "index.html is not what" "$work/s-front.log"'
+unsigned_copy s-digest && python3 -c 'import json, sys
+p = sys.argv[1]; d = json.load(open(p)); x = d["packages"][0]
+x["deb_sha256"] = ("0" if x["deb_sha256"][0] != "0" else "1") + x["deb_sha256"][1:]
+json.dump(d, open(p, "w"), indent=1)' "$work/s-digest/packages.json"
+sign_spoiled s-digest && rc=0 || rc=$?
+check "sign-index refuses a listing whose .deb isn't the one GitHub holds" '[ "$rc" != 0 ] && grep -q "is the listed one" "$work/s-digest.log" && [ ! -e "$work/s-digest-signed/deb/dists/stable/InRelease" ]'
+unsigned_copy s-pkgname && sed -i '0,/^Package: /s/^Package: .*/Package: other-name/' "$work/s-pkgname/deb/dists/stable/main/binary-amd64/Packages"
+sign_spoiled s-pkgname && rc=0 || rc=$?
+check "sign-index refuses an apt index naming a package the listing doesn't" '[ "$rc" != 0 ] && grep -q "is not that package" "$work/s-pkgname.log"'
 unsigned_copy s-good
 sign_spoiled s-good && rc=0 || rc=$?
 check "sign-index signs the index step's own site" '[ "$rc" = 0 ] && [ -s "$work/s-good-signed/deb/dists/stable/InRelease" ]'

@@ -98,14 +98,15 @@ the plan only for that choice:
   within `keep`, assets' digests, every apt stanza, which `apt-ftparchive` must give again from the `.deb` files), then
   runs `createrepo_c`;
 - `sign-index` signs `repomd.xml` and `Release` only after checking that `Release`'s hashes are the site's files, and
-  that `<slug>.repo`, `<slug>.sources`, `_headers`, `_redirects`, the front page (made again from `packages.json`) and
-  the served key are exactly what this checkout's templates and key give. Nothing signs those for the client, so a
+  that `<slug>.repo`, `<slug>.sources`, `_headers`, `_redirects`, `packages.json` (written again from the site's, each
+  entry this repository's own URLs and digests, with the key's fingerprint), the front page (made from that listing)
+  and the served key are exactly what this checkout's templates and key give. Nothing signs those for the client, so a
   `.repo` with `gpgcheck=0` or a redirect of its own would otherwise undo the signatures. The site may hold nothing
-  else, at any depth, but `packages.json` and the index files by name (`rpm/repodata/repomd.xml` and its hashed
+  else, at any depth, but the index files by name (`rpm/repodata/repomd.xml` and its hashed
   `primary`, `filelists` and `other`; `deb/dists/stable/Release` and `Packages`), and `repomd.xml` only repomd's own
   elements: Cloudflare Pages serves every file it is given and runs a `_worker.js`, so anything else could be a page
   under the site's name. Having checked it, `sign-index` never signs or uploads the index step's folder: it builds a
-  fresh one from only what it checked (the files it made itself, `packages.json`, `repomd.xml` with the metadata files
+  fresh one from only what it checked (the files it made itself, `repomd.xml` with the metadata files
   it lists by sha256, `Release` with the files it lists by sha256) and signs and uploads that. A check it forgets
   then leaves a file out of the site rather than letting it in.
 

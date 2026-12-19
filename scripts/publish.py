@@ -451,9 +451,9 @@ WEAK = ['-o', 'APT::FTPArchive::MD5=false', '-o', 'APT::FTPArchive::SHA1=false',
 # index       no key. Checks the plan against GitHub again (full releases of listed products, assets' digests, each
 #             apt stanza, which apt-ftparchive must give again from the .deb files), downloads the signed .rpm files
 #             and writes the unsigned site.
-# sign-index  the key. Signs repomd.xml and Release, after checking Release's hashes are the site's files and that
-#             the setup files, _redirects, the front page and the key are what this checkout's templates give, and
-#             that the site holds nothing else at any depth but packages.json and the index files by name.
+# sign-index  the key. Checks Release's hashes are the site's files, that the setup files, _redirects, the front page,
+#             packages.json and the key are what this checkout's templates give, and that the site holds nothing else
+#             at any depth but the index files by name; then signs a fresh copy of only what it checked (assemble).
 
 def check_step(cfg, source, require, work, cache, public_key):
     rpmdb = tempfile.mkdtemp(dir=work, prefix='rpmdb-')
@@ -701,6 +701,8 @@ def release_hashes(release_text):
             continue
         if inside and line.startswith(' '):
             digest, size, path = line.split()
+            if path in hashes:
+                die(f'Release lists {path} twice: not signing')
             hashes[path] = (int(size), digest)
         else:
             inside = False
@@ -727,7 +729,7 @@ def unexpected_entries(site, expected_files):
             elif n in dirs:
                 if rel not in INDEX_DIRS:
                     extra.append(rel)
-            elif rel not in expected_files and rel != 'packages.json' and not INDEX_FILE.fullmatch(rel):
+            elif rel not in expected_files and not INDEX_FILE.fullmatch(rel):
                 extra.append(rel)
     return sorted(extra)
 
@@ -750,8 +752,9 @@ def check_repomd(path):
 
 def assemble(site, out, expected_files, hashes):
     """The site to sign and deploy, built afresh in `out` from what sign-index has checked, never the index step's
-    folder as it is: the files made from this checkout, packages.json, repomd.xml and the metadata files it lists by
-    sha256, Release and the files it lists by sha256. Nothing else the index step wrote can reach the site."""
+    folder as it is: the files it made itself (expected_files, packages.json among them), repomd.xml and the metadata
+    files it lists by sha256, Release and the files it lists by sha256. Nothing else the index step wrote can reach the
+    site."""
     def put(rel, data):
         dest = os.path.join(out, rel)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -764,12 +767,6 @@ def assemble(site, out, expected_files, hashes):
 
     for name, data in expected_files.items():
         put(name, data)
-    packages_json = read('packages.json')
-    try:
-        json.loads(packages_json)
-    except ValueError as e:
-        die(f'packages.json is not JSON: {e}')
-    put('packages.json', packages_json)
     repomd = read('rpm/repodata/repomd.xml')
     root = ET.fromstring(repomd)
     ns = REPOMD_NS[0]
@@ -791,8 +788,8 @@ def assemble(site, out, expected_files, hashes):
 
 def sign_index_step(site, out, fpr, expected_files):
     """Checks the index step's site and signs a copy of it in `out` (assemble). expected_files: {name: bytes} the site
-    must hold exactly, made from this checkout (expected_site_files). The site may hold nothing else but packages.json
-    and the index files (INDEX_FILE): a site that does is refused outright rather than quietly trimmed."""
+    must hold exactly, made from this checkout (expected_site_files). The site may hold nothing else but the index
+    files (INDEX_FILE): a site that does is refused outright rather than quietly trimmed."""
     repomd = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
     dist = os.path.join(site, 'deb', 'dists', 'stable')
     for f in ('InRelease', 'Release.gpg'):
@@ -959,20 +956,40 @@ def main():
                         expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, unsigned))
 
 
+LISTING_KEYS = ('package', 'version', 'repo', 'deb', 'deb_sha256', 'rpm', 'rpm_sha256')
+
+
+def listing_entry_ok(cfg, github, x):
+    """One packages.json entry as index_step writes it: a listed product, a vX.Y.Z version, its release's .deb URL and
+    a signed .rpm URL on this repository's release <package>-v<version>, and sha256 digests."""
+    if not (isinstance(x, dict) and tuple(x) == LISTING_KEYS and all(isinstance(v, str) for v in x.values())):
+        return False
+    p = next((p for p in cfg['products'] if p['package'] == x['package']), None)
+    tag = 'v' + x['version']
+    rpm_base = f'{github}/{cfg["owner"]}/{cfg["packages_repo"]}/releases/download/{x["package"]}-{tag}/'
+    return bool(p and TAG.fullmatch(tag) and x['repo'] == p['repo']
+                and x['deb'] == f'{github}/{p["repo"]}/releases/download/{tag}/{p["deb_asset"]}'
+                and x['rpm'].startswith(rpm_base) and NAME.fullmatch(x['rpm'][len(rpm_base):])
+                and all(re.fullmatch(r'[0-9a-f]{64}', x[k]) for k in ('deb_sha256', 'rpm_sha256')))
+
+
 def expected_site_files(cfg, setup, site_url, github, fpr, public_key, site):
-    """The top-level files the site must hold byte for byte: the setup files, the key, and the front page made again
-    from the site's packages.json (whose package and version it shows only escaped)."""
+    """The top-level files the site must hold byte for byte: the setup files, the key, packages.json written again from
+    the site's own (each entry as index_step writes it, the key's fingerprint, nothing else), and the front page made
+    from that listing (whose package and version it shows only escaped). Written again, so the served packages.json is
+    the listing sign-index read, not other bytes (a duplicate key, say) that another reader takes differently."""
     files = {n: t.encode() for n, t in setup_files(cfg, setup, site_url, github, fpr).items()}
     with open(public_key, 'rb') as f:
         files[cfg['slug'] + '.asc'] = f.read()
     try:
-        listing = read_json(os.path.join(site, 'packages.json'))['packages']
-        listing = [{'package': x['package'], 'version': x['version']} for x in listing]
-        if not all(isinstance(v, str) for x in listing for v in x.values()):
-            raise TypeError('not a string')
-    except (OSError, ValueError, KeyError, TypeError) as e:
+        doc = read_json(os.path.join(site, 'packages.json'))
+    except (OSError, ValueError) as e:
         die(f'{site}/packages.json is not an index step\'s listing: {e}')
-    files['index.html'] = front_page(cfg, setup, site_url, fpr, listing).encode()
+    if not (isinstance(doc, dict) and tuple(doc) == ('fingerprint', 'packages') and doc['fingerprint'] == fpr
+            and isinstance(doc['packages'], list) and all(listing_entry_ok(cfg, github, x) for x in doc['packages'])):
+        die(f'{site}/packages.json is not an index step\'s listing')
+    files['packages.json'] = json.dumps(doc, indent=1).encode()
+    files['index.html'] = front_page(cfg, setup, site_url, fpr, doc['packages']).encode()
     return files
 
 

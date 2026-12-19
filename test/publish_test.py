@@ -304,11 +304,19 @@ class SignIndexSite(unittest.TestCase):
             f.write(b'key')
         self.addCleanup(os.unlink, self.key)
         self.setup = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup')
-        self.write('packages.json', json.dumps({'packages': [{'package': 'app', 'version': '1.0.0'}]}))
+        self.write('packages.json', json.dumps(self.listing(), indent=1))
 
     def write(self, name, text):
         with open(os.path.join(self.site, name), 'w') as f:
             f.write(text)
+
+    @staticmethod
+    def listing(**change):
+        entry = {'package': 'app', 'version': '1.0.0', 'repo': 'o/app',
+                 'deb': 'https://github.com/o/app/releases/download/v1.0.0/app.deb', 'deb_sha256': 'a' * 64,
+                 'rpm': 'https://github.com/o/packages/releases/download/app-v1.0.0/app-1.0.0-1.x86_64.rpm',
+                 'rpm_sha256': 'b' * 64}
+        return {'fingerprint': '0' * 40, 'packages': [{**entry, **change}]}
 
     def expected(self):
         return publish.expected_site_files(self.cfg, self.setup, self.cfg['url'], 'https://github.com', '0' * 40,
@@ -355,7 +363,7 @@ class SignIndexSite(unittest.TestCase):
     def tearDown_site(self):
         shutil.rmtree(self.site)
         os.mkdir(self.site)
-        self.write('packages.json', json.dumps({'packages': [{'package': 'app', 'version': '1.0.0'}]}))
+        self.write('packages.json', json.dumps(self.listing(), indent=1))
 
     def test_repomd_that_could_render_as_a_page(self):
         good = ('<?xml version="1.0" encoding="UTF-8"?>\n<repomd xmlns="http://linux.duke.edu/metadata/repo" '
@@ -380,6 +388,55 @@ class SignIndexSite(unittest.TestCase):
         self.write('packages.json', json.dumps({'packages': [{'package': ['app'], 'version': '1.0.0'}]}))
         assert_dies(self, "is not an index step's listing", self.expected)
 
+    def test_a_listing_that_isnt_the_index_steps(self):
+        # packages.json is served under the site's name: it lists only this repository's own URLs and the key's
+        # fingerprint, and is served as sign-index wrote it again, never as the index step's bytes.
+        other = 'https://github.com/o/packages/releases/download/app-v1.0.0/'
+        for doc in ({**self.listing(), 'fingerprint': '1' * 40}, {**self.listing(), 'extra': 1},
+                    self.listing(rpm='https://evil.example/app.rpm'), self.listing(rpm=other + 'x/../evil.rpm'),
+                    self.listing(deb='https://github.com/o/other/releases/download/v1.0.0/app.deb'),
+                    self.listing(version='1.0.0\n'), self.listing(package='other'), self.listing(deb_sha256='x'),
+                    {**self.listing(), 'packages': [{**self.listing()['packages'][0], 'note': '<script>'}]}):
+            with self.subTest(doc=doc):
+                self.write('packages.json', json.dumps(doc))
+                assert_dies(self, "is not an index step's listing", self.expected)
+        self.write('packages.json', json.dumps(self.listing(), indent=1))
+        self.index_tree()
+        self.write('packages.json', '{"fingerprint": "' + '0' * 40 + '", "packages": [], '
+                   + json.dumps(self.listing(), indent=1)[1:])
+        self.assertEqual(json.loads(self.expected()['packages.json']), self.listing())
+        assert_dies(self, 'packages.json is not what', publish.sign_index_step, self.site, self.out, '0' * 40,
+                    self.expected())
+
+    def test_release_listing_a_file_twice(self):
+        line = ' ' + 'a' * 64 + ' 1 main/binary-amd64/Packages\n'
+        assert_dies(self, 'lists main/binary-amd64/Packages twice', publish.release_hashes, 'SHA256:\n' + line * 2)
+
+    def test_assemble_copies_only_what_repomd_and_release_list(self):
+        def put(rel, data):
+            os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
+            with open(os.path.join(self.site, rel), 'wb') as f:
+                f.write(data)
+        primary = 'repodata/' + hashlib.sha256(b'p').hexdigest() + '-primary.xml.gz'
+        repomd = ('<?xml version="1.0"?>\n<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary">'
+                  '<checksum type="sha256">{}</checksum><location href="{}"/></data></repomd>\n')
+        put('rpm/' + primary, b'p')
+        put('rpm/repodata/' + 'c' * 64 + '-other.xml.gz', b'unlisted')
+        put('rpm/repodata/repomd.xml', repomd.format(hashlib.sha256(b'p').hexdigest(), primary).encode())
+        put('deb/dists/stable/Release', b'R')
+        put('deb/dists/stable/main/binary-amd64/Packages', b'P')
+        expected = {'index.html': b'front'}
+        publish.assemble(self.site, self.out, expected, {'main/binary-amd64/Packages': (1, 'x')})
+        got = sorted(os.path.relpath(os.path.join(d, n), self.out) for d, _, ns in os.walk(self.out) for n in ns)
+        self.assertEqual(got, sorted(['index.html', 'rpm/' + primary, 'rpm/repodata/repomd.xml',
+                                      'deb/dists/stable/Release', 'deb/dists/stable/main/binary-amd64/Packages']))
+        for why, sha, href in (("is not the file's", '0' * 64, primary),
+                               ('not a metadata file', hashlib.sha256(b'R').hexdigest(), '../deb/dists/stable/Release'),
+                               ('not a metadata file', hashlib.sha256(b'p').hexdigest(), 'repodata/repomd.xml')):
+            with self.subTest(href=href):
+                put('rpm/repodata/repomd.xml', repomd.format(sha, href).encode())
+                assert_dies(self, why, publish.assemble, self.site, tempfile.mkdtemp(dir=self.out), expected, {})
+
 
 class Workflow(unittest.TestCase):
     """publish.yml: an artifact a job downloads lands in a folder of its own, never over the checkout, so an artifact
@@ -394,6 +451,16 @@ class Workflow(unittest.TestCase):
         for s in downloads:
             with self.subTest(step=s.split('name: ', 1)[1].split('\n', 1)[0]):
                 self.assertRegex(s, r'\n          path: (site|\$\{\{ runner\.temp \}\}/[a-z-]+)\n')
+
+    def test_sign_index_uploads_the_site_it_built(self):
+        # The fresh --out folder, never the index step's (--site): only what sign-index checked reaches deploy.
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.github', 'workflows', 'publish.yml')
+        with open(path) as f:
+            job = f.read().split('\n  sign-index:\n', 1)[1].split('\n  deploy:\n', 1)[0]
+        self.assertIn('--site "$RUNNER_TEMP/site-unsigned" --out site ', job)
+        self.assertIn('path: ${{ runner.temp }}/site-unsigned\n', job.split('name: The signing key')[0])
+        self.assertTrue(job.rstrip().endswith('name: site\n          path: site\n          retention-days: 14\n'
+                                              '          if-no-files-found: error'))
 
 
 if __name__ == '__main__':

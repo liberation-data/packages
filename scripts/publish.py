@@ -617,8 +617,9 @@ def own_names(package, version):
 def check_record(cfg, x):
     """One record held to policy, or Check: a listed product's package from its own repo, the release's version, epoch
     0, an architecture this repository serves, every string plain (shape), no relation that acts on other packages
-    (Obsoletes, Conflicts, Breaks, Replaces) but of its former names, Provides of its own names only, and Requires and Depends on package
-    names, or for rpm on files the distribution provides, never on a path of this repository's products."""
+    (Obsoletes, Conflicts, Breaks, Replaces) but on its former names, Provides of its own names only, and Requires and
+    Depends on package names, or for rpm on files the distribution provides, never on a path of this repository's
+    products."""
     shape(x, RECORD_KEYS, 'a record')
     label = f'{x["package"]} {x["version"]}'
     p = next((p for p in cfg['products'] if p['package'] == x['package'] and p['repo'] == x['repo']), None)

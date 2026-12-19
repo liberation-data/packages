@@ -3,6 +3,11 @@ owner = "liberation-data"
 packages_repo = "packages"
 keep = 3
 
+[site]
+name = "Liberation Data"
+slug = "liberation-data"
+url = "https://packages.test:18443"
+
 [[product]]
 package = "ld-selftest"
 repo = "liberation-data/selftest"

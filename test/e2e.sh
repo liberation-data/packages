@@ -79,7 +79,7 @@ b bash -c '
   mkdir -m 700 /work/gnupg /work/gnupg-other
   gpg --batch --quiet --passphrase "" --quick-generate-key "E2E Test <e2e@example.test>" rsa3072 cert,sign never
   gpg --batch --with-colons --list-secret-keys | awk -F: "\$1==\"fpr\" {print \$10; exit}" > /work/fpr
-  gpg --batch --armor --export "$(cat /work/fpr)" > /work/key.asc
+  mkdir -p /work/keys && gpg --batch --armor --export "$(cat /work/fpr)" > /work/keys/liberation-data.asc
   GNUPGHOME=/work/gnupg-other gpg --batch --quiet --passphrase "" --quick-generate-key "Other <other@example.test>" rsa3072 cert,sign never
   gpgconf --kill all; GNUPGHOME=/work/gnupg-other gpgconf --kill all
   chmod -R a+rX /work/gnupg /work/gnupg-other' 2>/dev/null
@@ -99,12 +99,22 @@ b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.0 1.0.0 >/dev/
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v2.0.0 2.0.0 >/dev/null
 touch "$releases/v2.0.0/PRERELEASE"
 
+# As the workflow runs it: check and index in a keyring with no secret key (/work/gnupg-none, empty), sign-rpms and
+# sign-index in the key's. Each step reads only the files the one before wrote.
+pub() { b python3 -I /src/scripts/publish.py "$@"; }
 publish() {  # publish <site folder name> [--require ...]
   local out=$1; shift
-  b python3 -I /src/scripts/publish.py --config /src/test/products.toml --source local:/work/gh --out "/work/$out" \
-    --work /work/build --key-fpr "$fpr" --public-key /work/key.asc --site-url "$site_url" --github "$github" "$@"
+  local common=(--config /src/test/products.toml --source local:/work/gh --work /work/build --github "$github")
+  b env GNUPGHOME=/work/gnupg-none python3 -I /src/scripts/publish.py check "${common[@]}" --public-key /work/keys/liberation-data.asc \
+      --plan "/work/$out.plan" "$@" \
+    && pub sign-rpms "${common[@]}" --public-key /work/keys/liberation-data.asc --key-fpr "$fpr" --plan "/work/$out.plan" \
+      --signed "/work/$out.signed" \
+    && b env GNUPGHOME=/work/gnupg-none python3 -I /src/scripts/publish.py index "${common[@]}" \
+      --public-key /work/keys/liberation-data.asc --key-fpr "$fpr" --plan "/work/$out.plan" --signed "/work/$out.signed" \
+      --out "/work/$out" --site-url "$site_url" \
+    && pub sign-index --out "/work/$out" --key-fpr "$fpr"
 }
-mkdir -p "$work/build"
+mkdir -p "$work/build" "$work/gnupg-none" && chmod 700 "$work/gnupg-none"
 step "Publish (expect only v1.0.0)"
 publish site-1 --require ld-selftest=liberation-data/selftest@v1.0.0 > "$work/publish-1.log" 2>&1 \
   || { cat "$work/publish-1.log"; failed "publish v1.0.0"; exit 1; }
@@ -119,6 +129,51 @@ check "the signed rpm is attached to the packages release" '[ -f "$work/gh/liber
 check "_redirects sends the product's pool to its releases" 'grep -qx "/deb/pool/selftest/:tag/:file $github/liberation-data/selftest/releases/download/:tag/:file 302" "$work/site-1/_redirects"'
 check "the setup files name the site" 'grep -q "^baseurl=$site_url/rpm$" "$work/site-1/liberation-data.repo" && grep -q "^URIs: $site_url/deb$" "$work/site-1/liberation-data.sources"'
 
+step "The keyed steps trust nothing the unkeyed ones could forge"
+# Each spoiled plan or site below must be refused by the step that reads it, naming why.
+spoil_plan() {  # spoil_plan <name> <python statement on p, the plan> : writes $work/<name>.plan from site-1's
+  python3 -I -c 'import json, sys
+p = json.load(open(sys.argv[1]))
+exec(sys.argv[3])
+json.dump(p, open(sys.argv[2], "w"))' "$work/site-1.plan" "$work/$1.plan" "$2"
+}
+index_from() {  # index_from <plan name> : the index step on that plan, with site-1's signed list
+  b env GNUPGHOME=/work/gnupg-none python3 -I /src/scripts/publish.py index --config /src/test/products.toml \
+    --source local:/work/gh --work /work/build --github "$github" --public-key /work/keys/liberation-data.asc --key-fpr "$fpr" \
+    --plan "/work/$1.plan" --signed /work/site-1.signed --out "/work/site-$1" --site-url "$site_url"
+}
+spoil_plan p-deb 'p["releases"][0]["deb_sha256"] = "0" * 64'
+index_from p-deb > "$work/p-deb.log" 2>&1 && rc=0 || rc=$?
+check "index refuses a plan whose .deb digest isn't the release asset's" '[ "$rc" != 0 ] && grep -q "digest is not the plan" "$work/p-deb.log"'
+spoil_plan p-pre 'p["releases"][0]["tag"] = "v2.0.0"'
+index_from p-pre > "$work/p-pre.log" 2>&1 && rc=0 || rc=$?
+check "index refuses a plan naming a pre-release" '[ "$rc" != 0 ] && grep -q "is not a full release" "$work/p-pre.log"'
+spoil_plan p-excl 'p["releases"][0]["tag"] = "v0.8.0"'
+index_from p-excl > "$work/p-excl.log" 2>&1 && rc=0 || rc=$?
+check "index refuses a plan naming an excluded release" '[ "$rc" != 0 ] && grep -q "not a publishable tag" "$work/p-excl.log"'
+spoil_plan p-stanza 'p["packages"] += "\n" + p["packages"].replace("1.0.0", "0.9.0")'
+index_from p-stanza > "$work/p-stanza.log" 2>&1 && rc=0 || rc=$?
+check "index refuses an apt stanza the plan doesn't publish" '[ "$rc" != 0 ] && grep -q "stanzas for" "$work/p-stanza.log"'
+spoil_plan p-sha 'import re; p["packages"] = re.sub("SHA256: [0-9a-f]+", "SHA256: " + "1" * 64, p["packages"])'
+index_from p-sha > "$work/p-sha.log" 2>&1 && rc=0 || rc=$?
+check "index refuses an apt stanza whose sha256 isn't the release asset's" '[ "$rc" != 0 ] && grep -q "is not that package" "$work/p-sha.log"'
+spoil_plan p-prod 'p["releases"][0]["repo"] = "liberation-data/other"'
+index_from p-prod > "$work/p-prod.log" 2>&1 && rc=0 || rc=$?
+check "index refuses a plan naming a product products.toml doesn't list" '[ "$rc" != 0 ] && grep -q "does not list" "$work/p-prod.log"'
+spoil_plan p-file 'p["releases"][0]["rpm_file"] = "../x.rpm"'
+b env GNUPGHOME=/work/gnupg python3 -I /src/scripts/publish.py sign-rpms --config /src/test/products.toml \
+  --source local:/work/gh --work /work/build --github "$github" --public-key /work/keys/liberation-data.asc --key-fpr "$fpr" \
+  --plan /work/p-file.plan --signed /work/p-file.signed > "$work/p-file.log" 2>&1 && rc=0 || rc=$?
+check "sign-rpms refuses a plan whose rpm file name isn't the package's" '[ "$rc" != 0 ] && grep -q "rpm file name" "$work/p-file.log"'
+cp -r "$work/site-1" "$work/site-unsigned" && rm -f "$work/site-unsigned/rpm/repodata/repomd.xml.asc" \
+  "$work/site-unsigned/deb/dists/stable/InRelease" "$work/site-unsigned/deb/dists/stable/Release.gpg"
+printf 'Package: evil\n' >> "$work/site-unsigned/deb/dists/stable/main/binary-amd64/Packages"
+pub sign-index --out /work/site-unsigned --key-fpr "$fpr" > "$work/s-idx.log" 2>&1 && rc=0 || rc=$?
+check "sign-index refuses a site whose Packages isn't what Release lists" '[ "$rc" != 0 ] && grep -q "is not the file" "$work/s-idx.log"'
+check "sign-index signed nothing then" '[ ! -e "$work/site-unsigned/deb/dists/stable/InRelease" ] && [ ! -e "$work/site-unsigned/rpm/repodata/repomd.xml.asc" ]'
+pub sign-index --out /work/site-1 --key-fpr "$fpr" > "$work/s-twice.log" 2>&1 && rc=0 || rc=$?
+check "sign-index refuses a site already signed" '[ "$rc" != 0 ] && grep -q "signed already" "$work/s-twice.log"'
+
 publish site-x --require ld-selftest=liberation-data/selftest@v0.9.0 > "$work/publish-x.log" 2>&1 && rc=0 || rc=$?
 check "a dispatched release without the marker fails the run" '[ "$rc" != 0 ] && grep -q "installed-by-package marker" "$work/publish-x.log"'
 publish site-y --require ld-selftest=liberation-data/selftest@v0.8.0 > "$work/publish-y.log" 2>&1 && rc=0 || rc=$?
@@ -126,7 +181,7 @@ check "a dispatched excluded release fails the run" '[ "$rc" != 0 ] && grep -q "
 publish site-z --require ld-selftest=liberation-data/other@v1.0.0 > "$work/publish-z.log" 2>&1 && rc=0 || rc=$?
 check "a dispatch from a repository not on the allowlist fails the run" '[ "$rc" != 0 ] && grep -q "is not in" "$work/publish-z.log"'
 b env GNUPGHOME=/work/gnupg-other python3 -I /src/scripts/publish.py --config /src/test/products.toml --source local:/work/gh \
-  --out /work/site-k --work /work/build --key-fpr "$fpr" --public-key /work/key.asc > "$work/publish-k.log" 2>&1 && rc=0 || rc=$?
+  --out /work/site-k --work /work/build --key-fpr "$fpr" --public-key /work/keys/liberation-data.asc > "$work/publish-k.log" 2>&1 && rc=0 || rc=$?
 check "a keyring without the secret key fails the run, saying so" '[ "$rc" != 0 ] && grep -q "has no secret key" "$work/publish-k.log"'
 
 ln -sfn site-1 "$work/site"
@@ -204,7 +259,7 @@ ux "apt-get install -y -q --allow-downgrades ld-selftest=1.0.0" > "$work/ubuntu-
 check "Ubuntu: apt install ld-selftest=1.0.0 rolls back" '[ "$(deb_version)" = 1.0.0 ]'
 
 step "Checked from outside (scripts/verify-site.py)"
-b python3 -I /src/scripts/verify-site.py --site-url "$site_url" --public-key /work/key.asc --expect /work/site-2 \
+b python3 -I /src/scripts/verify-site.py --site-url "$site_url" --public-key /work/keys/liberation-data.asc --expect /work/site-2 \
   --wait 5 > "$work/verify-good.log" 2>&1 && rc=0 || rc=$?
 cat "$work/verify-good.log"
 check "verify-site passes on the good site, both packages through redirects" '[ "$rc" = 0 ] && grep -q "^apt ld-selftest 1.0.1: 2 redirect(s), 200" "$work/verify-good.log" && grep -q "^dnf ld-selftest 1.0.1: 1 redirect(s), 200" "$work/verify-good.log"'
@@ -240,7 +295,7 @@ v=0
 verify_refuses() {  # verify_refuses <name> <pattern>: scripts/verify-site.py fails on the live site, saying <pattern>
   local log rc
   v=$((v + 1)); log=$work/verify-bad-$v.log
-  b python3 -I /src/scripts/verify-site.py --site-url "$site_url" --public-key /work/key.asc --wait 0 > "$log" 2>&1 \
+  b python3 -I /src/scripts/verify-site.py --site-url "$site_url" --public-key /work/keys/liberation-data.asc --wait 0 > "$log" 2>&1 \
     && rc=0 || rc=$?
   if [ "$rc" != 0 ] && grep -E -q "$2" "$log"; then pass "$1"; else failed "$1"; tail -8 "$log" | sed 's/^/     /'; fi
 }

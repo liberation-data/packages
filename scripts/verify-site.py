@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks the live site from outside, as a client would:
 
-- liberation-data.asc, the key users install, is the public key byte for byte.
+- <slug>.asc (the --public-key file's name), the key users install, is the public key byte for byte.
 - InRelease and Release.gpg verify against the public key; each index file InRelease lists has the size and SHA256
   it gives; repomd.xml.asc verifies repomd.xml, and every file repomd.xml lists (primary, filelists, other) has the
   checksum it gives: dnf fetches filelists too, so one that doesn't match breaks it as surely as primary.
@@ -108,9 +108,11 @@ def check_site(a, site, tmp, home):
             return finish()
         time.sleep(10)
 
+    # The site serves the key under the name the repository's own file has: keys/<slug>.asc as <slug>.asc.
+    key_name = os.path.basename(a.public_key)
     with open(a.public_key, 'rb') as f:
-        if curl_get(f'{site}/liberation-data.asc') != f.read():
-            fail('liberation-data.asc is not the public key')
+        if curl_get(f'{site}/{key_name}') != f.read():
+            fail(f'{key_name} is not the public key')
 
     # apt
     p = os.path.join(tmp, 'InRelease')

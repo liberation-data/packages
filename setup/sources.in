@@ -1,0 +1,8 @@
+# @NAME@ packages for Ubuntu and Debian: @SITE_URL@
+# Key fingerprint: @FINGERPRINT@ (the keyring: /etc/apt/keyrings/@SLUG@.asc)
+Types: deb
+URIs: @SITE_URL@/deb
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/@SLUG@.asc

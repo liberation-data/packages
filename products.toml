@@ -13,6 +13,14 @@ owner = "liberation-data"
 packages_repo = "packages"   # this repository: signed .rpm files are attached to its releases, <package>-v<version>
 keep = 3                     # full releases kept in the indexes per product, newest first (rollback: dnf downgrade, apt install pkg=version)
 
+# The site: its name in the setup files and the apt Release, the slug that names those files (<slug>.repo,
+# <slug>.sources, <slug>.asc, and keys/<slug>.asc here) and the dnf repository id, and its address. Embabel's
+# repository is this code with its own products.toml and key.
+[site]
+name = "Liberation Data"
+slug = "liberation-data"
+url = "https://packages.liberation-data.com"
+
 [[product]]
 package = "fornax-studio"
 repo = "liberation-data/fornax-studio"
@@ -35,4 +43,14 @@ package = "liberation-mail"
 repo = "liberation-data/mail"
 deb_asset = "liberation-mail-linux-amd64.deb"
 rpm_asset = "liberation-mail-linux-x86_64.rpm"
+exclude = []
+
+# Fornax4j: the shared model server, packaged on its own (fornax4j#1024), which the apps' packages depend on
+# (fornax4j >= X). No release carries these assets yet, so the indexes list none until one does; change the asset
+# names here if Fornax names them differently.
+[[product]]
+package = "fornax4j"
+repo = "liberation-data/fornax4j"
+deb_asset = "fornax4j-linux-amd64.deb"
+rpm_asset = "fornax4j-linux-x86_64.rpm"
 exclude = []

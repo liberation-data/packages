@@ -33,8 +33,8 @@ Notes:
 
 | File | What it is |
 |---|---|
-| [`liberation-data.repo`](setup/liberation-data.repo.in) | `/etc/yum.repos.d/`: `gpgcheck=1` (each rpm is signed), `repo_gpgcheck=1` (the index is signed) |
-| [`liberation-data.sources`](setup/liberation-data.sources.in) | `/etc/apt/sources.list.d/`, deb822: suite `stable`, component `main`, `Signed-By: /etc/apt/keyrings/liberation-data.asc` |
+| [`liberation-data.repo`](setup/repo.in) | `/etc/yum.repos.d/`: `gpgcheck=1` (each rpm is signed), `repo_gpgcheck=1` (the index is signed) |
+| [`liberation-data.sources`](setup/sources.in) | `/etc/apt/sources.list.d/`, deb822: suite `stable`, component `main`, `Signed-By: /etc/apt/keyrings/liberation-data.asc` |
 | [`liberation-data.asc`](keys/liberation-data.asc) | The public key. Its fingerprint is on the site's front page and in `gpg --show-keys keys/liberation-data.asc` |
 
 **Earlier versions:** the newest three releases of each product stay in the indexes.
@@ -81,12 +81,30 @@ product in [`products.toml`](products.toml):
    An `.rpm` may not obsolete any other package: dnf would install it in place of that package on every machine with
    this repository, including machines that never installed this product.
 4. Sign each new `.rpm` once (a signed copy already attached is checked and reused, never signed again).
-5. Rebuild and sign the indexes.
-6. Deploy to Cloudflare Pages: one atomic switch, so `InRelease` and `Packages` never disagree.
-7. Check the live site from outside (`scripts/verify-site.py`).
+5. Rebuild the indexes, then sign them.
+6. Deploy a preview to Cloudflare Pages and check it from outside (`scripts/verify-site.py`).
+7. Deploy it live, one atomic switch, so `InRelease` and `Packages` never disagree, and check that too. If the live
+   site doesn't check out, the run rolls back to the deployment that was live before it, and fails.
+
+**The key never meets a package tool.** Steps 1–3 run in a job with no secrets (`publish.py check`), which writes a
+plan: which releases passed, their digests, and apt's `Packages` text. The keyed jobs trust the plan only for that
+choice:
+- `sign-rpms` signs a planned `.rpm` only once GitHub confirms its bytes are that release's asset, and runs no package
+  tool but `rpmsign` and `rpmkeys`;
+- `index` (no secrets) checks the plan against GitHub and `products.toml` again (full releases of listed products,
+  within `keep`, assets' digests, every apt stanza), then runs `createrepo_c`;
+- `sign-index` signs `repomd.xml` and `Release` only after checking that `Release`'s hashes are the site's files.
+
+No job restores a cache. `apt`'s indexes carry SHA256 alone, the hash GitHub gives for a release asset, so every hash
+apt checks is one the run checked.
 
 A release that fails a check is left out with a warning, unless it is the one the run was asked to publish, which
 fails the run.
+
+**Another brand.** The publishing code takes the brand from `products.toml`: its `[site]` table gives the name, the
+slug (`<slug>.repo`, `<slug>.sources`, `<slug>.asc`, `keys/<slug>.asc`, the dnf repository id) and the address.
+Embabel's repository for Embabel Worlds is this code with its own `products.toml` and its own key; its copy of
+`scripts/new-signing-key.sh` changes the four names at its top (repository, user ID, key file, backup names).
 
 ## Publishing a release (for each product's release workflow)
 
@@ -247,16 +265,16 @@ The key exists nowhere else.
 - sign with both for a while;
 - tell users.
 
-| In the `publish` environment (only `main` deploys) | Kind | What |
-|---|---|---|
-| `PACKAGES_SIGNING_KEY` | secret | The armoured private key (from `scripts/new-signing-key.sh`) |
-| `PACKAGES_SIGNING_FINGERPRINT` | variable | Its fingerprint, checked against the key and `keys/liberation-data.asc` |
-| `CLOUDFLARE_API_TOKEN` | secret | A token for Account › Cloudflare Pages › Edit only |
-| `CLOUDFLARE_ACCOUNT_ID` | variable | The Cloudflare account |
-| `PAGES_PROJECT` | variable | The Pages project, deployed to its production branch `main` |
+| Where | Name | Kind | What |
+|---|---|---|---|
+| The repository | `PACKAGES_SIGNING_FINGERPRINT` | variable | The key's fingerprint, checked against the key and `keys/liberation-data.asc` (the `index` job, which has no environment, reads it too) |
+| The `publish` environment (only `main` deploys) | `PACKAGES_SIGNING_KEY` | secret | The armoured private key (from `scripts/new-signing-key.sh`) |
+| The `publish` environment | `CLOUDFLARE_API_TOKEN` | secret | A token for Account › Cloudflare Pages › Edit only |
+| The `publish` environment | `CLOUDFLARE_ACCOUNT_ID` | variable | The Cloudflare account |
+| The `publish` environment | `PAGES_PROJECT` | variable | The Pages project, deployed to its production branch `main` |
 
-**Who sees which secret:** the workflow's `build` job sees only the signing key, and its `deploy` job only the
-Cloudflare token.
+**Who sees which secret:** `sign-rpms` and `sign-index` see only the signing key, `deploy` only the Cloudflare token,
+and `check` and `index`, which read the packages, none.
 
 ## Tests
 
@@ -267,7 +285,8 @@ python3 -I test/publish_test.py           # publish.py's checks and release choi
 ```
 
 **`test/e2e.sh`** builds dummy releases in a container with the publish runner's tools, signs them with a throwaway
-key, and publishes them with `scripts/publish.py`. Local stand-ins replace the site (applying the built `_redirects`),
+key, and publishes them with `scripts/publish.py`'s four steps, as the workflow runs them: `check` and `index` in a
+keyring with no secret key. Spoiled plans and sites must be refused by the keyed steps. Local stand-ins replace the site (applying the built `_redirects`),
 github.com and GitHub's asset host. Then Fedora and Ubuntu clients:
 - add the repository as above;
 - install, upgrade and roll back;

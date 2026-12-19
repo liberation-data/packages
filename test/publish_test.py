@@ -215,8 +215,10 @@ class SignedAsset(unittest.TestCase):
 class LoadConfig(unittest.TestCase):
     """products.toml refusals: above all, a repo outside `owner`, which the apt redirects and xml:base assume."""
 
-    good = ('owner = "o"\npackages_repo = "packages"\nkeep = 3\n[[product]]\npackage = "app"\nrepo = "o/app"\n'
-            'deb_asset = "app.deb"\nrpm_asset = "app.rpm"\n')
+    head = ('owner = "o"\npackages_repo = "packages"\nkeep = 3\n'
+            '[site]\nname = "Example"\nslug = "example"\nurl = "https://packages.example.com"\n')
+    product = '[[product]]\npackage = "app"\nrepo = "o/app"\ndeb_asset = "app.deb"\nrpm_asset = "app.rpm"\n'
+    good = head + product
 
     def load(self, text):
         with tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False) as f:
@@ -228,7 +230,7 @@ class LoadConfig(unittest.TestCase):
         self.assertEqual(self.load(self.good)['products'][0]['repo'], 'o/app')
 
     def test_refusals(self):
-        twice = self.good + self.good.split('\n', 3)[3].replace('"app"', '"app2"')
+        twice = self.good + self.product.replace('"app"', '"app2"')
         for text, why in (
                 (self.good.replace('repo = "o/app"', 'repo = "other/app"'), 'must be o/<name>'),
                 (self.good.replace('repo = "o/app"', 'repo = "o/app/x"'), 'must be o/<name>'),
@@ -237,7 +239,12 @@ class LoadConfig(unittest.TestCase):
                 (self.good.replace('"app"', '"App"', 1), 'not a valid package name'),
                 (self.good.replace('keep = 3', 'keep = 0'), 'keep must be'),
                 (self.good + 'exclude = ["1.0.0"]\n', 'exclude must be'),
-                (twice, 'listed once')):
+                (twice, 'listed once'),
+                (self.good.replace('[site]', '[place]'), 'needs a [site] table'),
+                (self.good.replace('slug = "example"', 'slug = "../x"'), 'site.slug'),
+                (self.good.replace('name = "Example"', 'name = "<b>"'), 'site.name'),
+                (self.good.replace('https://packages.example.com', 'http://packages.example.com'), 'site.url'),
+                (self.good.replace('https://packages.example.com', 'https://p.example.com/x'), 'site.url')):
             with self.subTest(why=why):
                 assert_dies(self, why, self.load, text)
 

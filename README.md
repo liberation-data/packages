@@ -151,7 +151,7 @@ package here provides are its own (above). So:
 - **rpm Requires** may name a package, a soname or capability (`libc.so.6()(64bit)`, `rtld(GNU_HASH)`), or a file the
   distribution's own repositories provide, which is only the shells and env rpm adds itself (`/bin/sh`, `/bin/bash`,
   `/usr/bin/sh`, `/usr/bin/bash`, `/usr/bin/env`), each as `name [op version]` in the charset, or alternatives of
-  those as rpm writes them, `(libXtst or libXtst6)` (no `and`, `if` or `with`, and no paths in them). Any other path
+  those as rpm writes them, `(libXtst or libXtst6)` (no `and`, `if`, `unless` or `with`, and no paths in them). Any other path
   is refused: it could be a file one of this repository's products installs, and those install commands outside their
   prefix too. A release whose rpm needs another is skipped with a warning by `check`.
 - **A dependency on another repository.** If no release here provides a required name at the required version, an
@@ -159,6 +159,8 @@ package here provides are its own (above). So:
   repository's products provide (`fornax4j-0.4`).
 - **A dependency between products names the package**, with a version where it needs one: worlds'
   `fornax4j-0.4 >= 0.4.6`, the package of fornax4j's 0.4 line. Never a file the other product installs.
+- **Weak dependencies reach no index**: the records carry no rpm Recommends, Suggests, Supplements or Enhances and no
+  deb Suggests or Enhances, so neither client sees them.
 - **deb Depends, Pre-Depends and Recommends** are package names only, each `name [(op version)]`, alternatives with
   ` | `; apt has no file dependencies. No architecture qualifier but `:any`, no `[arch]` restriction.
 - **A dependency on this repository's packages is met by what is served with it.** A dependency (deb Recommends too,
@@ -169,7 +171,9 @@ package here provides are its own (above). So:
   `name >= X.Y.Z` (`(>= X.Y.Z)` in a `.deb`). `=`, `>`, `<`, versions with a release or epoch and a deb `:any` are
   refused there, since rpm ignores a release the requirement leaves out and dpkg does not, and apt meets `:any` only from
   a `Multi-Arch: allowed` package. An rpm's arch-qualified name (`kit(x86-64)`) is met only by a record providing it, and
-  a `.deb` whose revision dpkg sorts below its version (`0.4.6-~1`) does not meet `>= 0.4.6`. `check` drops a release whose dependency won't be met, and then any release that
+  a `.deb` whose revision dpkg sorts below its version (`0.4.6-~1`) does not meet `>= 0.4.6`. A dependency (any field,
+  any alternative) on a product's former name (`kiln-studio`), or a line of one, is refused too: no package here
+  provides it, so only another repository could. `check` drops a release whose dependency won't be met, and then any release that
   depended on it, with a warning (a dispatched one fails the run); `sign-index` refuses to sign such records.
 
 **Lines.** A product built in compatible lines, installed side by side, is one package per line: `fornax4j-0.4` takes

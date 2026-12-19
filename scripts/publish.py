@@ -843,6 +843,15 @@ def ours(cfg, name):
         for p in cfg['products'])
 
 
+def former(cfg, name):
+    """Whether a dependency on `name` names a product's former name (kiln-studio), or a line of one (kiln-studio-0.2,
+    which the old package provided as its line): no package here provides either, so only another repository could."""
+    name = name.split('(')[0].removesuffix(':any')
+    names = frozenset().union(*(p['obsoletes'] for p in cfg['products']))
+    line = LINE.match(name)
+    return name in names or bool(line and line['base'] in names)
+
+
 def rpm_alternatives(d):
     """A Requires entry as its alternatives, each (name, op, version): a rich (a or b) has several. The name is whole,
     as dnf matches it: kit(x86-64) is met only by a provide of kit(x86-64)."""
@@ -880,11 +889,13 @@ def provided(records, kind):
 def unmet_dependencies(cfg, records):
     """{(package, version): why} for each record whose dependency on this repository's packages no record among
     `records` meets (every alternative that names one must be met), or that is in another form than name or
-    name >= X.Y.Z."""
+    name >= X.Y.Z, or that names a product's former name (any alternative)."""
     have = {k: provided(records, k) for k in ('rpm', 'deb')}
 
     def why(kind, d, alternatives):
         for name, op, ver in alternatives:
+            if former(cfg, name):
+                return f'it depends on {d!r}, a former name of a product here, which only another repository could provide'
             if not ours(cfg, name):
                 continue
             if op not in (None, '>=') or (op and not REQ_VERSION.fullmatch(ver)) or name.endswith(':any'):

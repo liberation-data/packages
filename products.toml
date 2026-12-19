@@ -18,7 +18,8 @@
 #              and the .deb in Conflicts, Breaks and Replaces, unversioned. Nothing else, not even the package itself:
 #              a package here otherwise obsoletes, conflicts with, breaks and replaces nothing. A former name is no product's, and only one product's former
 #              name. dnf upgrade then replaces an installed old package with the new one. apt upgrade does not (it
-#              installs no new package): apt removes the old one only when the new one is installed.
+#              installs no new package): apt removes the old one only when the new one is installed. No package here may
+#              depend on a former name: only another repository could provide it.
 
 owner = "liberation-data"
 packages_repo = "packages"   # this repository: signed .rpm files are attached to its releases, <package>-v<version>

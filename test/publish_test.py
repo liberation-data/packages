@@ -498,7 +498,8 @@ class Policy(unittest.TestCase):
                       ['/usr/bin/App-helper'], ['/usr/bin/fornax'], ['/bin/sh/x'], ['/usr/bin/python3']):
             with self.subTest(value=value):
                 self.refused('a path not among', record(**{'rpm.requires': value}))
-        for value in (['(gtk3 and nss)'], ['(gtk3 if nss)'], ['(gtk3)'], ['(/bin/sh or bash)'], ['((a or b) or c)'],
+        for value in (['(gtk3 and nss)'], ['(gtk3 if nss)'], ['(gtk3 if nss else gtk2)'], ['(gtk3 unless nss)'],
+                      ['(gtk3 with nss)'], ['(gtk3)'], ['(/bin/sh or bash)'], ['((a or b) or c)'],
                       ['(a or b) or c'], ['app >= '], ['app >= 1.0-1-2'], ['app => 1.0'], ['app>=1.0']):
             with self.subTest(value=value):
                 self.refused('not "name', record(**{'rpm.requires': value}))
@@ -1023,6 +1024,19 @@ class Dependencies(unittest.TestCase):
                 got = self.unmet(*records)
                 self.assertEqual(list(got), [('app', '1.0.0')])
                 self.assertRegex(got[('app', '1.0.0')], why)
+
+    def test_a_former_name_is_refused(self):
+        # old-app, app's former name, is no package here: only another repository could provide it, in any field and
+        # any alternative; so is old-app-1.0, the line the old package provided.
+        for key, value in (('rpm.requires', ['old-app']), ('rpm.requires', ['old-app(x86-64) >= 1.0.0']),
+                           ('rpm.requires', ['(libfoo or old-app)']), ('rpm.requires', ['old-app-1.0']),
+                           ('deb.Depends', ['libfoo | old-app']), ('deb.Pre-Depends', ['old-app (>= 1.0.0)']),
+                           ('deb.Recommends', ['old-app:any'])):
+            with self.subTest(value=value):
+                x = record('kit', '0.4.6', **{'rpm.requires': [], 'deb.Depends': [], key: value})
+                got = self.unmet(x)
+                self.assertEqual(list(got), [('kit', '0.4.6')])
+                self.assertRegex(got[('kit', '0.4.6')], 'a former name of a product here')
 
     def test_line_packages(self):
         cfg = {**CFG, 'products': [CFG['products'][0], {**CFG['products'][1], 'package': 'kit-0.4', 'tags': (0, 4)}]}

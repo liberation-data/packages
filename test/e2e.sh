@@ -356,12 +356,6 @@ for c in F2 E9; do
   dnf_setup "${!c}" > "$work/setup-$c.log" 2>&1 || cat "$work/setup-$c.log"
   "$rt" exec "${!c}" dnf -y -q --disablerepo='*' --enablerepo=liberation-data makecache > /dev/null 2>&1 || true
   "$rt" exec "${!c}" bash -c "$dnf_dump" > "$work/dnf-$c.txt" 2>&1 || true
-  "$rt" cp "$work/old/ld-selftest-old-linux-x86_64.rpm" "${!c}:/root/old.rpm"
-  "$rt" exec "${!c}" rpm -i --nosignature /root/old.rpm > "$work/old-$c.log" 2>&1 || cat "$work/old-$c.log"
-  "$rt" exec "${!c}" dnf -y --disablerepo='*' --enablerepo=liberation-data upgrade > "$work/obsolete-$c.log" 2>&1 \
-    || tail -20 "$work/obsolete-$c.log"
-  check "$c: dnf upgrade replaces the installed former name, ld-selftest-old, with ld-selftest 1.0.1" \
-    '! "$rt" exec "${!c}" rpm -q ld-selftest-old >/dev/null && [ "$("$rt" exec "${!c}" rpm -q --qf "%{VERSION}" ld-selftest)" = 1.0.1 ]'
   "$rt" exec "${!c}" dnf -y --disablerepo='*' --enablerepo=liberation-data install ld-selftest-app-0.1.0 \
     > "$work/app-$c.log" 2>&1 && rc=0 || rc=$?
   [ "$rc" = 0 ] || tail -20 "$work/app-$c.log"
@@ -370,6 +364,15 @@ for c in F2 E9; do
   refused "$c: dnf refuses ld-selftest-app 0.2.0, whose ld-selftest-1.0 >= 1.0.9 isn't published" \
     'nothing provides ld-selftest-1.0 >= 1.0.9' "$rt" exec "${!c}" bash -c \
     "dnf -y --disablerepo='*' --enablerepo=liberation-data install ld-selftest-app-0.2.0 2>&1"
+  # Then with only the former name installed (ld-selftest-app and ld-selftest removed, so the upgrade must install
+  # ld-selftest in its place):
+  "$rt" exec "${!c}" rpm -e ld-selftest-app ld-selftest > "$work/old-$c.log" 2>&1 || cat "$work/old-$c.log"
+  "$rt" cp "$work/old/ld-selftest-old-linux-x86_64.rpm" "${!c}:/root/old.rpm"
+  "$rt" exec "${!c}" rpm -i --nosignature /root/old.rpm >> "$work/old-$c.log" 2>&1 || cat "$work/old-$c.log"
+  "$rt" exec "${!c}" dnf -y --disablerepo='*' --enablerepo=liberation-data upgrade > "$work/obsolete-$c.log" 2>&1 \
+    || tail -20 "$work/obsolete-$c.log"
+  check "$c: dnf upgrade replaces the installed former name, ld-selftest-old, with ld-selftest 1.0.1" \
+    '! "$rt" exec "${!c}" rpm -q ld-selftest-old >/dev/null && [ "$("$rt" exec "${!c}" rpm -q --qf "%{VERSION}" ld-selftest)" = 1.0.1 ]'
 done
 apt_setup "$U2" > "$work/setup-U2.log" 2>&1 || cat "$work/setup-U2.log"
 "$rt" exec "$U2" apt-cache show ld-selftest ld-selftest-app > "$work/apt-U2.txt" 2>&1 || true

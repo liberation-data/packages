@@ -11,9 +11,9 @@ For each release:
 - Downloads its .deb and .rpm (named in products.toml), checks each against the digest GitHub's API gives for it,
   checks the package's own name, version (the tag's) and architecture, and the installed-by-package marker:
   /usr/share/<package>/installed-by-package with manager=apt (deb) or manager=dnf (rpm), package=<package> and a
-  prefix= that the package installs under; that the .rpm obsoletes no other package; and its record (below) against
-  sign-index's policy. A release that fails a check is skipped with a warning, unless it is the one --require names,
-  which fails the run.
+  prefix= that the package installs under; that the .rpm obsoletes no other package but its former names; and its
+  record (below) against sign-index's policy. A release that fails a check is skipped with a warning, unless it is
+  the one --require names, which fails the run.
 - rpm: signs a copy once and attaches it to this repository's release <package>-v<version>. A later run finds it
   there, checks it is signed by the key and is the same package (header and payload digests), and uses it as it is:
   it is never signed again (a new signature would change its bytes).

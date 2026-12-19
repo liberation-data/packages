@@ -104,8 +104,8 @@ class InspectRpm(unittest.TestCase):
     """inspect_rpm's header checks, with rpm's answers stubbed: each must be a Check (the release is skipped), never a
     die or a traceback later, when signing, that would stop every product's publish."""
 
-    def inspect(self, release='1', obsoletes='', identity='a' * 64 + ' ' + 'b' * 64):
-        answers = {'%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n': f'app\n1.0.0\n{release}\nx86_64\n',
+    def inspect(self, release='1', obsoletes='', identity='a' * 64 + ' ' + 'b' * 64, epoch='(none)'):
+        answers = {'%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n%{EPOCH}\\n': f'app\n1.0.0\n{release}\nx86_64\n{epoch}\n',
                    '[%{OBSOLETENAME}\\n]': obsoletes, '%{SHA256HEADER} %{PAYLOADDIGEST}': identity}
         real = publish.rpm_query
         publish.rpm_query = lambda path, fmt: answers[fmt]
@@ -123,6 +123,10 @@ class InspectRpm(unittest.TestCase):
     def test_no_header_digest_is_a_check(self):
         with self.assertRaisesRegex(publish.Check, 'no SHA256 header digest'):
             self.inspect(identity='(none) (none)')
+
+    def test_an_epoch_is_a_check(self):
+        with self.assertRaisesRegex(publish.Check, 'has an epoch'):
+            self.inspect(epoch='1')
 
     def test_line_break_in_a_header_field_is_a_check(self):
         # rpm prints header strings as they are, and a crafted header may hold a line break.
@@ -329,7 +333,7 @@ class SignIndexSite(unittest.TestCase):
         for name, data in self.expected().items():
             self.write(name, data.decode())
         self.write('_worker.js', 'export default {}')
-        assert_dies(self, "holds ['_worker.js']", publish.sign_index_step, self.site, self.out, '0' * 40, self.expected())
+        assert_dies(self, "holds ['_worker.js']", publish.sign_index_step, self.site, self.out, '0' * 40, self.expected(), {})
 
     def index_tree(self):
         for name, data in self.expected().items():
@@ -355,7 +359,7 @@ class SignIndexSite(unittest.TestCase):
                 self.write(rel, 'x')
                 self.assertIn(rel, publish.unexpected_entries(self.site, self.expected()))
                 assert_dies(self, 'which the index step doesn\'t write', publish.sign_index_step, self.site, self.out, '0' * 40,
-                            self.expected())
+                            self.expected(), {})
 
     def test_a_link_or_an_empty_folder_is_refused(self):
         self.index_tree()
@@ -409,7 +413,7 @@ class SignIndexSite(unittest.TestCase):
                    + json.dumps(self.listing(), indent=1)[1:])
         self.assertEqual(json.loads(self.expected()['packages.json']), self.listing())
         assert_dies(self, 'packages.json is not what', publish.sign_index_step, self.site, self.out, '0' * 40,
-                    self.expected())
+                    self.expected(), {})
 
     def test_release_listing_a_file_twice(self):
         line = ' ' + 'a' * 64 + ' 1 main/binary-amd64/Packages\n'
@@ -426,19 +430,24 @@ class SignIndexSite(unittest.TestCase):
         put('rpm/' + primary, b'p')
         put('rpm/repodata/' + 'c' * 64 + '-other.xml.gz', b'unlisted')
         put('rpm/repodata/repomd.xml', repomd.format(hashlib.sha256(b'p').hexdigest(), primary).encode())
-        put('deb/dists/stable/Release', b'R')
+        # The index step's Release carries fields apt obeys besides its hashes: the one signed is sign-index's own.
+        put('deb/dists/stable/Release', b'Acquire-By-Hash: yes\nSigned-By: ' + b'F' * 40 + b'\nSHA256:\n x 1 y\n')
         put('deb/dists/stable/main/binary-amd64/Packages', b'P')
         expected = {'index.html': b'front'}
-        publish.assemble(self.site, self.out, expected, {'main/binary-amd64/Packages': (1, 'x')})
+        publish.assemble(self.site, self.out, expected, {'main/binary-amd64/Packages': (1, 'a' * 64)},
+                         {'Origin': 'O', 'Suite': 'stable'})
         got = sorted(os.path.relpath(os.path.join(d, n), self.out) for d, _, ns in os.walk(self.out) for n in ns)
         self.assertEqual(got, sorted(['index.html', 'rpm/' + primary, 'rpm/repodata/repomd.xml',
                                       'deb/dists/stable/Release', 'deb/dists/stable/main/binary-amd64/Packages']))
+        with open(os.path.join(self.out, 'deb/dists/stable/Release')) as f:
+            self.assertRegex(f.read(), r'\AOrigin: O\nSuite: stable\nDate: \w{3}, \d\d \w{3} \d{4} [\d:]{8} \+0000\n'
+                                       r'SHA256:\n a{64} +1 main/binary-amd64/Packages\n\Z')
         for why, sha, href in (("is not the file's", '0' * 64, primary),
                                ('not a metadata file', hashlib.sha256(b'R').hexdigest(), '../deb/dists/stable/Release'),
                                ('not a metadata file', hashlib.sha256(b'p').hexdigest(), 'repodata/repomd.xml')):
             with self.subTest(href=href):
                 put('rpm/repodata/repomd.xml', repomd.format(sha, href).encode())
-                assert_dies(self, why, publish.assemble, self.site, tempfile.mkdtemp(dir=self.out), expected, {})
+                assert_dies(self, why, publish.assemble, self.site, tempfile.mkdtemp(dir=self.out), expected, {}, {})
 
 
 class CheckServed(unittest.TestCase):
@@ -522,6 +531,14 @@ class CheckServed(unittest.TestCase):
         self.put_packages(self.stanza, xz=self.stanza + '\n' + self.stanza.replace('v1.0.0', 'v0.9.0'))
         assert_dies(self, 'Packages.xz is not Packages', self.check)
 
+    def test_a_field_apt_reads_that_this_check_would_not(self):
+        # apt reads field names without case or blanks before the colon, and a repeated field as its last: either
+        # would point apt at another asset, with its hash, under a stanza this check took as the listed one.
+        for extra in ('sha256: ' + 'c' * 64, 'SHA256 : ' + 'c' * 64, 'filename: pool/app/v0.9.0/app.deb'):
+            with self.subTest(extra=extra):
+                self.put_packages(self.stanza + extra + '\n')
+                assert_dies(self, "isn't one field", self.check)
+
     def test_a_bomb_is_refused_unread(self):
         self.put('deb/dists/stable/main/binary-amd64/Packages.gz', gzip.compress(b'\0' * (publish.INDEX_MAX + 2)))
         assert_dies(self, 'expands to more than', self.check)
@@ -546,6 +563,10 @@ class CheckServed(unittest.TestCase):
                 ('exactly one', self.primary.format(good.replace('</package>', '<location href="x"/></package>'))),
                 ('exactly one', self.primary.format(good.replace('<name>app</name>', ''))),
                 ('not a listed signed rpm', self.primary.format(good.replace('ver="1.0.0"', 'ver="9.0.0"'))),
+                # The rest of the version dnf compares: either would rank this release above later ones.
+                ('not a listed signed rpm', self.primary.format(good.replace('epoch="0"', 'epoch="9"'))),
+                ('not a listed signed rpm', self.primary.format(good.replace('rel="1"', 'rel="1.x86_64"'))),
+                ('not a listed signed rpm', self.primary.format(good.replace('<arch>x86_64<', '<arch>src<'))),
                 ('not a listed signed rpm', self.primary.format(good.replace(' xml:base="https://github.com/o/"', ''))),
                 ('not a listed signed rpm', self.primary.format(good.replace('github.com/o/', 'evil.example/'))),
                 ('leaves out a listed signed rpm', self.primary.format('')),
@@ -554,6 +575,15 @@ class CheckServed(unittest.TestCase):
             with self.subTest(why=why, xml=xml):
                 self.put_primary(xml)
                 assert_dies(self, why, self.check)
+
+    def test_repomd_location_elsewhere(self):
+        self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)))
+        path = os.path.join(self.site, 'rpm/repodata/repomd.xml')
+        with open(path) as f:
+            xml = f.read()
+        with open(path, 'w') as f:
+            f.write(xml.replace('<location href', '<location xml:base="https://elsewhere.example/" href', 1))
+        assert_dies(self, 'repomd.xml lists', self.check)
 
     def test_repomd_that_lists_a_primary_dnf_might_take_instead(self):
         for kinds in (('primary', 'filelists', 'other', 'primary_zck'), ('primary', 'filelists', 'other', 'other'),

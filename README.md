@@ -107,14 +107,16 @@ the plan only for that choice:
   elements: Cloudflare Pages serves every file it is given and runs a `_worker.js`, so anything else could be a page
   under the site's name. Having checked it, `sign-index` never signs or uploads the index step's folder: it builds a
   fresh one from only what it checked (the files it made itself, `repomd.xml` with the metadata files
-  it lists by sha256, `Release` with the files it lists by sha256) and signs and uploads that. A check it forgets
+  it lists by sha256, the files `Release` lists by sha256, and a `Release` of its own listing them: the index step's other
+  `Release` fields, which apt obeys too, never get signed) and signs and uploads that. A check it forgets
   then leaves a file out of the site rather than letting it in.
 - Before signing, `sign-index` also checks with GitHub itself what the key is about to vouch for: each listed package
   is a full, not excluded release of a listed product (at most `keep` each), its `.deb` and signed `.rpm` are the
   assets GitHub holds by digest, and the apt and dnf indexes name exactly those packages and digests: `Packages` and
-  each compressed copy apt may fetch instead, which must be `Packages` itself, and `primary.xml` read as dnf's libsolv
-  reads it (element names as written; no doctype, no namespace declared below the root, one name, version, checksum
-  and location per package), from a `repomd.xml` listing only `primary`, `filelists` and `other`.
+  each compressed copy apt may fetch instead, which must be `Packages` itself, read as apt reads it (field names in
+  any case, each once), and `primary.xml` read as dnf's libsolv reads it (element names as written; no doctype, no
+  namespace declared below the root, one name, arch, version, checksum and location per package, epoch 0 and the
+  signed rpm's release and arch), from a `repomd.xml` listing only `primary`, `filelists` and `other`, each at its own path on the site.
 - `deploy` publishes only the site `sign-index` built: `sign-index` records a hash over every path and file
   (`scripts/site-hash.sh`), and `deploy` checks the site it downloaded against it before Cloudflare sees it.
 - `_headers` serves everything with `Content-Security-Policy: … sandbox` and no script source, so nothing served under
@@ -154,7 +156,7 @@ POST https://api.github.com/repos/liberation-data/packages/dispatches
 - **The release:** a full release (not a draft or pre-release) of a repository listed for that package in
   `products.toml`. It has exactly the `.deb` and `.rpm` assets named there.
 - **The packages:**
-  - each package's own name is `package`, and its version is the tag without the `v`;
+  - each package's own name is `package`, and its version is the tag without the `v` (the `.rpm` with no epoch);
   - each carries the installed-by-package marker (below).
 - **The token:** a fine-grained personal access token owned by **liberation-data**, for the repository
   `liberation-data/packages` only, with **Contents: Read and write** (the permission `repository_dispatch` requires).

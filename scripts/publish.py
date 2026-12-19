@@ -52,6 +52,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import xml.etree.ElementTree as ET
 import zlib
@@ -300,10 +301,13 @@ def rpm_query(path, fmt):
 
 def inspect_rpm(path, product, version, label):
     # rpm prints header strings as they are: a crafted one with a line break must be a Check, not a traceback.
-    fields = rpm_query(path, '%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n').split('\n')
-    if len(fields) != 5 or fields[4]:
-        raise Check(f'{label}: a name, version, release or architecture holds a line break')
-    name, ver, rel, arch = fields[:4]
+    fields = rpm_query(path, '%{NAME}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n%{EPOCH}\\n').split('\n')
+    if len(fields) != 6 or fields[5]:
+        raise Check(f'{label}: a name, version, release, architecture or epoch holds a line break')
+    name, ver, rel, arch, epoch = fields[:5]
+    # sign-index takes dnf's index only with epoch 0: an epoch would rank this release above every later one.
+    if epoch != '(none)':
+        raise Check(f'{label}: it has an epoch ({epoch[:20]!r}); a package here has none')
     if name != product['package']:
         raise Check(f'{label}: package name {name!r} is not {product["package"]}')
     if ver != version:
@@ -543,7 +547,8 @@ def sign_rpms_step(cfg, plan, source, work, cache, public_key, fpr):
     return signed
 
 
-STANZA_FIELDS = ('Package', 'Version', 'Architecture', 'Filename', 'Size', 'SHA256')
+APT_FIELDS = {k.lower(): k for k in ('Package', 'Version', 'Architecture', 'Filename', 'Size', 'SHA256', 'MD5sum', 'SHA1',
+                                     'SHA512')}
 
 
 def split_stanzas(text):
@@ -563,12 +568,14 @@ def check_packages(text, expected):
         for line in s.split('\n'):
             if line[:1] in (' ', '\t'):
                 continue
-            k, sep, v = line.partition(': ')
-            if not sep:
-                k, sep, v = line.partition(':')
+            # apt reads a field's name without case or the blanks before its colon, and a repeated one as its last:
+            # 'sha256 :' after 'SHA256:' would be the hash apt checks.
+            k, sep, v = line.partition(':')
+            k = k.strip().lower()
             if not sep or k in fields:
                 die(f'the plan\'s Packages has a line {line[:80]!r} that isn\'t one field')
             fields[k] = v.strip()
+        fields = {APT_FIELDS.get(k, k): v for k, v in fields.items()}
         fn = fields.get('Filename')
         if fn not in expected or fn in seen:
             die(f'the plan\'s Packages names {fn!r}, which is not a planned .deb')
@@ -605,13 +612,23 @@ def build_apt(cfg, packages, site):
         f.write(gzip.compress(data, mtime=0))
     with open(os.path.join(bindir, 'Packages.xz'), 'wb') as f:
         f.write(lzma.compress(data))
-    fields = {'Origin': cfg['name'], 'Label': cfg['name'], 'Suite': 'stable', 'Codename': 'stable',
-              'Architectures': 'amd64', 'Components': 'main',
-              'Description': f'{cfg["name"]} packages: {cfg["url"]}'}
-    opts = [x for k, v in fields.items() for x in ('-o', f'APT::FTPArchive::Release::{k}={v}')]
+    opts = [x for k, v in release_fields(cfg).items() for x in ('-o', f'APT::FTPArchive::Release::{k}={v}')]
     release = out(['apt-ftparchive', *WEAK, *opts, 'release', '.'], cwd=dist)
     with open(os.path.join(dist, 'Release'), 'w') as f:
         f.write(release)
+
+
+def release_fields(cfg):
+    return {'Origin': cfg['name'], 'Label': cfg['name'], 'Suite': 'stable', 'Codename': 'stable',
+            'Architectures': 'amd64', 'Components': 'main', 'Description': f'{cfg["name"]} packages: {cfg["url"]}'}
+
+
+def release_text(fields, hashes):
+    """The Release sign-index signs: these fields, today's date and the SHA256 list it checked, nothing else. Not the
+    index step's Release, whose other fields apt also obeys (Acquire-By-Hash, Signed-By, Valid-Until, a future Date)."""
+    date = time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime())
+    return (''.join(f'{k}: {v}\n' for k, v in {**fields, 'Date': date}.items()) + 'SHA256:\n'
+            + ''.join(f' {d} {n:>16} {p}\n' for p, (n, d) in sorted(hashes.items())))
 
 
 def setup_files(cfg, setup, site_url, github, fpr):
@@ -754,11 +771,11 @@ def check_repomd(path):
         die(f'{path} holds elements that aren\'t repomd\'s: not signing')
 
 
-def assemble(site, out, expected_files, hashes):
+def assemble(site, out, expected_files, hashes, fields):
     """The site to sign and deploy, built afresh in `out` from what sign-index has checked, never the index step's
     folder as it is: the files it made itself (expected_files, packages.json among them), repomd.xml and the metadata
-    files it lists by sha256, Release and the files it lists by sha256. Nothing else the index step wrote can reach the
-    site."""
+    files it lists by sha256, and a Release of its own (release_text: `fields`) listing the files the index step's
+    Release lists by sha256, which it copies. Nothing else the index step wrote can reach the site."""
     def put(rel, data):
         dest = os.path.join(out, rel)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -785,12 +802,12 @@ def assemble(site, out, expected_files, hashes):
             die(f'repomd.xml\'s sha256 for {href} is not the file\'s')
         put('rpm/' + href, body)
     put('rpm/repodata/repomd.xml', repomd)
-    put('deb/dists/stable/Release', read('deb/dists/stable/Release'))
+    put('deb/dists/stable/Release', release_text(fields, hashes).encode())
     for path in hashes:
         put('deb/dists/stable/' + path, read('deb/dists/stable/' + path))
 
 
-def sign_index_step(site, out, fpr, expected_files):
+def sign_index_step(site, out, fpr, expected_files, fields):
     """Checks the index step's site and signs a copy of it in `out` (assemble). expected_files: {name: bytes} the site
     must hold exactly, made from this checkout (expected_site_files). The site may hold nothing else but the index
     files (INDEX_FILE): a site that does is refused outright rather than quietly trimmed."""
@@ -827,7 +844,7 @@ def sign_index_step(site, out, fpr, expected_files):
         if os.path.islink(full) or os.path.getsize(full) != size or sha256(full) != digest:
             die(f'Release\'s hash for {path} is not the file\'s')
     empty_dir(out)
-    assemble(site, out, expected_files, hashes)
+    assemble(site, out, expected_files, hashes, fields)
     repomd = os.path.join(out, 'rpm', 'repodata', 'repomd.xml')
     dist = os.path.join(out, 'deb', 'dists', 'stable')
     release = os.path.join(dist, 'Release')
@@ -929,7 +946,7 @@ def main():
         source = LocalSource(a.source[6:]) if a.source.startswith('local:') else GitHubSource()
         files = expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.site)
         check_served(cfg, a.site, source, a.github, json.loads(files['packages.json'])['packages'])
-        sign_index_step(a.site, a.out, fpr, files)
+        sign_index_step(a.site, a.out, fpr, files, release_fields(cfg))
         return
     if not URL.match(a.github):
         die(f'{a.github}: must be https://host[:port], no path')
@@ -962,7 +979,7 @@ def main():
         index_step(cfg, plan, signed, source, work, cache, unsigned, a.github, site_url, a.setup, a.public_key, fpr)
         files = expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, unsigned)
         check_served(cfg, unsigned, source, a.github, json.loads(files['packages.json'])['packages'])
-        sign_index_step(unsigned, a.out, fpr, files)
+        sign_index_step(unsigned, a.out, fpr, files, release_fields(cfg))
 
 
 LISTING_KEYS = ('package', 'version', 'repo', 'deb', 'deb_sha256', 'rpm', 'rpm_sha256')
@@ -1026,7 +1043,7 @@ def decompressed(opener, path, label):
     return data
 
 
-PRIMARY_FIELDS = ('name', 'version', 'checksum', 'location')
+PRIMARY_FIELDS = ('name', 'arch', 'version', 'checksum', 'location')
 
 
 def primary_packages(data):
@@ -1077,7 +1094,8 @@ def check_primary(site, expected, base):
     for d in ET.parse(path).getroot().findall(ns + 'data'):
         loc = d.find(ns + 'location')
         href, kind = loc.get('href') if loc is not None else None, d.get('type')
-        if (kind not in ('primary', 'filelists', 'other') or kind in hrefs
+        # Only href: dnf's librepo fetches a file from a location's xml:base, which this site's checks never read.
+        if (kind not in ('primary', 'filelists', 'other') or kind in hrefs or loc is None or set(loc.attrib) != {'href'}
                 or not re.fullmatch(rf'repodata/[0-9a-f]{{64}}-{kind}\.xml\.gz', href or '')):
             die(f'repomd.xml lists {kind!r} at {href!r}: not createrepo_c\'s primary, filelists and other')
         hrefs[kind] = href
@@ -1087,10 +1105,14 @@ def check_primary(site, expected, base):
     seen = set()
     for pkg in primary_packages(primary):
         if any(len(pkg.get(k, [])) != 1 for k in PRIMARY_FIELDS):
-            die('the dnf index lists a package without exactly one name, version, checksum and location')
-        (_, name), (ver, _), (cks, digest), (loc, _) = (pkg[k][0] for k in PRIMARY_FIELDS)
+            die('the dnf index lists a package without exactly one name, arch, version, checksum and location')
+        (_, name), (_, arch), (ver, _), (cks, digest), (loc, _) = (pkg[k][0] for k in PRIMARY_FIELDS)
         want = expected.get(digest) if cks.get('type') == 'sha256' else None
-        if (not want or digest in seen or name != want[0] or ver.get('ver') != want[1] or loc.get('href') != want[2]
+        # The whole version dnf compares, epoch and release too (epoch="9" would rank it above every later release), and
+        # the architecture: the signed rpm's file name is <name>-<version>-<release>.<arch>.rpm.
+        nevra = f'{want[0]}-{ver.get("ver")}-{ver.get("rel")}.{arch}.rpm' if want else None
+        if (not want or digest in seen or name != want[0] or ver.get('ver') != want[1] or ver.get('epoch') != '0'
+                or want[2].rsplit('/', 1)[1] != nevra or loc.get('href') != want[2]
                 or loc.get('xml:base') != base):
             die(f'the dnf index lists a package that is not a listed signed rpm: {name[:80]!r}')
         seen.add(digest)

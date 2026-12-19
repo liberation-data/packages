@@ -286,8 +286,9 @@ class LoadConfig(unittest.TestCase):
 
 
 class SignIndexSite(unittest.TestCase):
-    """sign-index refuses, before any signing, a site whose top level isn't the index step's: a Pages _worker.js would
-    serve whatever it likes, and the front page is what people copy their setup from."""
+    """sign-index refuses, before any signing, a site holding anything the index step doesn't write, at any depth: a
+    Pages _worker.js would serve whatever it likes, a page anywhere would be served under the site's name, and the front
+    page is what people copy their setup from."""
 
     def setUp(self):
         self.site = tempfile.mkdtemp()
@@ -316,6 +317,62 @@ class SignIndexSite(unittest.TestCase):
             self.write(name, data.decode())
         self.write('_worker.js', 'export default {}')
         assert_dies(self, "holds ['_worker.js']", publish.sign_index_step, self.site, '0' * 40, self.expected())
+
+    def index_tree(self):
+        for name, data in self.expected().items():
+            self.write(name, data.decode())
+        for rel in ('rpm/repodata/repomd.xml', 'rpm/repodata/' + 'a' * 64 + '-primary.xml.gz',
+                    'deb/dists/stable/Release', 'deb/dists/stable/main/binary-amd64/Packages.xz'):
+            os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
+            self.write(rel, '')
+
+    def test_the_index_steps_tree_is_all_expected(self):
+        self.index_tree()
+        self.assertEqual(publish.unexpected_entries(self.site, self.expected()), [])
+
+    def test_anything_else_anywhere_below_is_refused(self):
+        # Pages serves every file it is given: a page under rpm/ or deb/ would phish under the site's name, and a
+        # 404.html would answer every missing path below it.
+        for rel in ('deb/install.html', 'rpm/repodata/404.html', 'deb/pool/app/v1.0.0/app.deb',
+                    'deb/dists/stable/main/binary-amd64/index.html', '_worker.js/index.js', '.well-known/x'):
+            with self.subTest(rel=rel):
+                self.tearDown_site()
+                self.index_tree()
+                os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
+                self.write(rel, 'x')
+                self.assertIn(rel, publish.unexpected_entries(self.site, self.expected()))
+                assert_dies(self, 'which the index step doesn\'t write', publish.sign_index_step, self.site, '0' * 40,
+                            self.expected())
+
+    def test_a_link_or_an_empty_folder_is_refused(self):
+        self.index_tree()
+        os.symlink('repodata', os.path.join(self.site, 'rpm', 'other'))
+        os.mkdir(os.path.join(self.site, 'functions'))
+        self.assertEqual(publish.unexpected_entries(self.site, self.expected()), ['functions', 'rpm/other'])
+
+    def tearDown_site(self):
+        shutil.rmtree(self.site)
+        os.mkdir(self.site)
+        self.write('packages.json', json.dumps({'packages': [{'package': 'app', 'version': '1.0.0'}]}))
+
+    def test_repomd_that_could_render_as_a_page(self):
+        good = ('<?xml version="1.0" encoding="UTF-8"?>\n<repomd xmlns="http://linux.duke.edu/metadata/repo" '
+                'xmlns:rpm="http://linux.duke.edu/metadata/rpm"><revision>1</revision><data type="primary">'
+                '<location href="repodata/x-primary.xml.gz"/></data></repomd>\n')
+        path = os.path.join(self.site, 'repomd.xml')
+        self.write('repomd.xml', good)
+        publish.check_repomd(path)
+        for why, text in (
+                ("aren't repomd's", good.replace('<revision>', '<h:script xmlns:h="http://www.w3.org/1999/xhtml">'
+                                                 'alert(1)</h:script><revision>')),
+                ("aren't repomd's", good.replace('<repomd xmlns="http://linux.duke.edu/metadata/repo"',
+                                                 '<repomd xmlns="http://www.w3.org/1999/xhtml"')),
+                ("not createrepo_c's", good.replace('?>\n', '?>\n<?xml-stylesheet href="x.xsl"?>', 1)),
+                ("not createrepo_c's", good.replace('?>\n', '?>\n<!DOCTYPE repomd [<!ENTITY a "a">]>', 1)),
+                ("not createrepo_c's", good.split('?>', 1)[1])):
+            with self.subTest(text=text):
+                self.write('repomd.xml', text)
+                assert_dies(self, why, publish.check_repomd, path)
 
     def test_a_listing_that_isnt_strings(self):
         self.write('packages.json', json.dumps({'packages': [{'package': ['app'], 'version': '1.0.0'}]}))

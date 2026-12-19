@@ -199,6 +199,12 @@ check "sign-index refuses a served key that isn't the key" '[ "$rc" != 0 ] && gr
 unsigned_copy s-worker && printf 'export default {}\n' > "$work/s-worker/_worker.js"
 sign_spoiled s-worker && rc=0 || rc=$?
 check "sign-index refuses a site with a file the index step doesn't write (a Pages _worker.js)" '[ "$rc" != 0 ] && grep -q "_worker.js" "$work/s-worker.log" && [ ! -e "$work/s-worker/deb/dists/stable/InRelease" ]'
+unsigned_copy s-page && printf '<h1>Install</h1>\n' > "$work/s-page/deb/install.html"
+sign_spoiled s-page && rc=0 || rc=$?
+check "sign-index refuses a site with a page below the top level the index step doesn't write" '[ "$rc" != 0 ] && grep -q "deb/install.html" "$work/s-page.log" && [ ! -e "$work/s-page/deb/dists/stable/InRelease" ]'
+unsigned_copy s-repomd && sed -i 's|<revision>|<h:script xmlns:h="http://www.w3.org/1999/xhtml">alert(1)</h:script><revision>|' "$work/s-repomd/rpm/repodata/repomd.xml"
+sign_spoiled s-repomd && rc=0 || rc=$?
+check "sign-index refuses a repomd.xml a browser would run as a page" '[ "$rc" != 0 ] && grep -q "elements that aren" "$work/s-repomd.log"'
 unsigned_copy s-front && sed -i 's|/liberation-data.repo |/elsewhere.repo |' "$work/s-front/index.html"
 sign_spoiled s-front && rc=0 || rc=$?
 check "sign-index refuses a front page that isn't the template's" '[ "$rc" != 0 ] && grep -q "index.html is not what" "$work/s-front.log"'

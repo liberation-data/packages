@@ -12,7 +12,8 @@
 #   check       no secret    downloads every candidate release and checks it with dpkg-deb, rpm, cpio, apt-ftparchive
 #   sign-rpms   the key      signs each planned .rpm not yet signed (rpmsign), once GitHub confirms its bytes
 #   index       no secret    checks the plan against GitHub again (apt-ftparchive) and builds the unsigned site (createrepo_c)
-#   sign-index  the key      signs repomd.xml and Release, once Release's hashes, the setup files and the front page check out
+#   sign-index  the key      signs repomd.xml and Release, once Release's hashes, the setup files, the front page and the
+#                            site's file list (nothing but what index writes, at any depth) check out
 #   deploy      Cloudflare   deploys a preview, checks it, deploys it live, checks that, and rolls back if that fails
 # No job restores a cache. The keyed and deploy jobs run in the `publish` environment, which only `main` may use. One
 # run at a time: a run that a newer one replaces while waiting loses nothing, since every run rebuilds every product.

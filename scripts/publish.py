@@ -52,6 +52,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import xml.etree.ElementTree as ET
 
 TAG = re.compile(r'^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 PACKAGE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
@@ -451,7 +452,7 @@ WEAK = ['-o', 'APT::FTPArchive::MD5=false', '-o', 'APT::FTPArchive::SHA1=false',
 #             and writes the unsigned site.
 # sign-index  the key. Signs repomd.xml and Release, after checking Release's hashes are the site's files and that
 #             the setup files, _redirects, the front page and the key are what this checkout's templates give, and
-#             that the top level holds nothing else.
+#             that the site holds nothing else at any depth but packages.json and the index files by name.
 
 def check_step(cfg, source, require, work, cache, public_key):
     rpmdb = tempfile.mkdtemp(dir=work, prefix='rpmdb-')
@@ -705,10 +706,59 @@ def release_hashes(release_text):
     return hashes
 
 
+# Every file the index step writes below the top level, by name: Cloudflare Pages serves whatever else the site holds
+# (a phishing page, a 404.html, a _worker.js folder), so sign-index refuses anything that isn't one of these.
+INDEX_DIRS = {'rpm', 'rpm/repodata', 'deb', 'deb/dists', 'deb/dists/stable', 'deb/dists/stable/main',
+              'deb/dists/stable/main/binary-amd64'}
+INDEX_FILE = re.compile(r'rpm/repodata/(repomd\.xml|[0-9a-f]{64}-(primary|filelists|other)\.xml\.gz)'
+                        r'|deb/dists/stable/(Release|main/binary-amd64/Packages(\.gz|\.xz)?)')
+REPOMD_NS = ('{http://linux.duke.edu/metadata/repo}', '{http://linux.duke.edu/metadata/rpm}')
+
+
+def unexpected_entries(site, expected_files):
+    """Every path in the site that the index step doesn't write, symbolic links included: [relative path]."""
+    extra = []
+    for d, dirs, files in os.walk(site):
+        for n in dirs + files:
+            rel = os.path.relpath(os.path.join(d, n), site).replace(os.sep, '/')
+            if os.path.islink(os.path.join(d, n)):
+                extra.append(rel)
+            elif n in dirs:
+                if rel not in INDEX_DIRS:
+                    extra.append(rel)
+            elif rel not in expected_files and rel != 'packages.json' and not INDEX_FILE.fullmatch(rel):
+                extra.append(rel)
+    return sorted(extra)
+
+
+def check_repomd(path):
+    """repomd.xml is served as XML, which a browser renders: only repomd elements, and no doctype, stylesheet or
+    other markup that could make it a page (XHTML elements in it would run as one)."""
+    with open(path, 'rb') as f:
+        data = f.read()
+    head, sep, body = data.partition(b'?>')
+    if not (data.startswith(b'<?xml ') and sep) or re.search(rb'<[!?]', body):
+        die(f'{path} is not createrepo_c\'s repomd.xml: not signing')
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError as e:
+        die(f'{path} is not XML: {e}')
+    if root.tag != REPOMD_NS[0] + 'repomd' or not all(e.tag.startswith(REPOMD_NS) for e in root.iter()):
+        die(f'{path} holds elements that aren\'t repomd\'s: not signing')
+
+
 def sign_index_step(site, fpr, expected_files):
     """expected_files: {name: bytes} the site must hold exactly, made from this checkout (expected_site_files). The
-    top level holds nothing else but packages.json, rpm and deb: Cloudflare Pages would run a _worker.js there."""
-    extra = sorted(set(os.listdir(site)) - set(expected_files) - {'packages.json', 'rpm', 'deb'})
+    site holds nothing else but packages.json and the index files (INDEX_FILE): Cloudflare Pages serves or runs
+    whatever else is there."""
+    repomd = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
+    dist = os.path.join(site, 'deb', 'dists', 'stable')
+    for f in ('InRelease', 'Release.gpg'):
+        if os.path.lexists(os.path.join(dist, f)):
+            die(f'{dist}/{f} already exists: the site is signed already')
+    if os.path.lexists(repomd + '.asc'):
+        die(f'{repomd}.asc already exists: the site is signed already')
+    extra = unexpected_entries(site, expected_files)
     if extra:
         die(f'the site holds {extra}, which the index step doesn\'t write: not signing')
     for name, want in expected_files.items():
@@ -718,17 +768,11 @@ def sign_index_step(site, fpr, expected_files):
         with open(path, 'rb') as f:
             if f.read() != want:
                 die(f'{name} is not what this repository\'s templates give: not signing')
-    repomd = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
-    dist = os.path.join(site, 'deb', 'dists', 'stable')
     release = os.path.join(dist, 'Release')
     for f in (repomd, release):
         if not os.path.isfile(f) or os.path.islink(f):
             die(f'{f} is missing: not an index step\'s site')
-    for f in ('InRelease', 'Release.gpg'):
-        if os.path.lexists(os.path.join(dist, f)):
-            die(f'{dist}/{f} already exists: the site is signed already')
-    if os.path.lexists(repomd + '.asc'):
-        die(f'{repomd}.asc already exists: the site is signed already')
+    check_repomd(repomd)
     with open(release) as f:
         hashes = release_hashes(f.read())
     files = sorted(os.path.relpath(os.path.join(d, n), dist) for d, _, ns in os.walk(dist) for n in ns

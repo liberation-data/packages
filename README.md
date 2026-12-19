@@ -99,9 +99,12 @@ the plan only for that choice:
   runs `createrepo_c`;
 - `sign-index` signs `repomd.xml` and `Release` only after checking that `Release`'s hashes are the site's files, and
   that `<slug>.repo`, `<slug>.sources`, `_headers`, `_redirects`, the front page (made again from `packages.json`) and
-  the served key are exactly what this checkout's templates and key give, with nothing else at the site's top level.
-  Nothing signs those for the client, so a `.repo` with `gpgcheck=0`, a redirect of its own, or a `_worker.js` (which
-  Cloudflare Pages would run) would otherwise undo the signatures.
+  the served key are exactly what this checkout's templates and key give. Nothing signs those for the client, so a
+  `.repo` with `gpgcheck=0` or a redirect of its own would otherwise undo the signatures. The site may hold nothing
+  else, at any depth, but `packages.json` and the index files by name (`rpm/repodata/repomd.xml` and its hashed
+  `primary`, `filelists` and `other`; `deb/dists/stable/Release` and `Packages`), and `repomd.xml` only repomd's own
+  elements: Cloudflare Pages serves every file it is given and runs a `_worker.js`, so anything else could be a page
+  under the site's name.
 
 **What the split doesn't cover, on purpose.** The trust boundary is the key, not every parser:
 - The plan still chooses which releases pass. A check job taken over through a crafted package could name another

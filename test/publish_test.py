@@ -191,36 +191,79 @@ class SelectReleases(unittest.TestCase):
                 assert_dies(self, why, self.select, releases, tag, exclude)
 
 
+def stub_gh(test, answers):
+    """A gh on PATH that answers each call by the first key of `answers` (a path, with --paginate --slurp for a list)
+    found in its arguments: (stdout, stderr, exit code). Returns the file its calls are logged in, one a line."""
+    d = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, d)
+    with open(os.path.join(d, 'answers.json'), 'w') as f:
+        json.dump(answers, f)
+    with open(os.path.join(d, 'gh'), 'w') as f:
+        f.write(f"""#!{sys.executable} -I
+import json, sys
+args = ' '.join(sys.argv[1:])
+open({os.path.join(d, 'calls')!r}, 'a').write(args + '\\n')
+answers = json.load(open({os.path.join(d, 'answers.json')!r}))
+out, err, rc = next(v for k, v in answers.items() if k in args)
+sys.stdout.write(out); sys.stderr.write(err); sys.exit(rc)
+""")
+    os.chmod(os.path.join(d, 'gh'), 0o755)
+    path = os.environ['PATH']
+    test.addCleanup(os.environ.__setitem__, 'PATH', path)
+    os.environ['PATH'] = d + os.pathsep + path
+    return os.path.join(d, 'calls')
+
+
+def gh_asset(name, state='uploaded', n=0):
+    return {'name': name, 'state': state, 'browser_download_url': f'u{n}', 'digest': 'sha256:' + 'a' * 64, 'size': 7}
+
+
 class SignedAsset(unittest.TestCase):
     """GitHubSource.signed_asset, with a stub gh on PATH: an asset not fully uploaded or a release GitHub says is not
-    found means "sign it now"; any other gh failure stops the run, so an API outage never leads to signing again."""
+    found means "sign it now"; any other gh failure stops the run, so an API outage never leads to signing again. The
+    release's assets are read from its own assets list, every page of it."""
 
-    def asset(self, stdout, stderr='', rc=0):
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d)
-        with open(os.path.join(d, 'gh'), 'w') as f:
-            f.write(f'#!/bin/sh\nprintf %s {shlex.quote(stdout)}\nprintf %s {shlex.quote(stderr)} >&2\nexit {rc}\n')
-        os.chmod(os.path.join(d, 'gh'), 0o755)
-        path = os.environ['PATH']
-        self.addCleanup(os.environ.__setitem__, 'PATH', path)
-        os.environ['PATH'] = d + os.pathsep + path
+    def asset(self, stdout, stderr='', rc=0, assets=None):
+        pages = assets if assets is not None else [[gh_asset('other.rpm'), gh_asset('app.rpm')]]
+        stub_gh(self, {'--paginate --slurp repos/o/packages/releases/5/assets?per_page=100': [json.dumps(pages), '', 0],
+                       'repos/o/packages/releases/tags/app-v1.0.0': [stdout, stderr, rc]})
         return publish.GitHubSource().signed_asset('o/packages', 'app-v1.0.0', 'app.rpm')
 
-    def release(self, state):
-        return json.dumps({'assets': [{'name': 'other.rpm', 'state': 'uploaded', 'browser_download_url': 'u0'},
-                                      {'name': 'app.rpm', 'state': state, 'browser_download_url': 'u',
-                                       'digest': 'sha256:' + 'a' * 64, 'size': 7}]})
-
     def test_uploaded_asset(self):
-        self.assertEqual(self.asset(self.release('uploaded')),
-                         {'url': 'u', 'digest': 'sha256:' + 'a' * 64, 'size': 7, 'uploaded': True})
+        self.assertEqual(self.asset('{"id": 5}'), {'url': 'u0', 'digest': 'sha256:' + 'a' * 64, 'size': 7,
+                                                   'uploaded': True})
+
+    def test_asset_past_the_first_page(self):
+        pages = [[gh_asset(f'x{i}.rpm') for i in range(100)], [gh_asset('app.rpm', n=1)]]
+        self.assertEqual(self.asset('{"id": 5}', assets=pages)['url'], 'u1')
 
     def test_no_asset_yet(self):
-        self.assertIsNone(self.asset(self.release('starter')))
+        self.assertIsNone(self.asset('{"id": 5}', assets=[[gh_asset('app.rpm', 'starter')]]))
         self.assertIsNone(self.asset('', 'gh: Not Found (HTTP 404)', 1))
 
     def test_other_failure_stops_the_run(self):
         assert_dies(self, 'reading o/packages release app-v1.0.0', self.asset, '', 'HTTP 502: Bad Gateway', 1)
+
+
+class Releases(unittest.TestCase):
+    """GitHubSource.releases reads every page of releases, and a release's assets, every page of them, only when
+    first used: so neither a repository with more than 100 releases nor a release with more than 100 assets loses one."""
+
+    def test_every_page(self):
+        rel = [[{'id': i, 'tag_name': f'v0.0.{i}', 'draft': False, 'prerelease': i == 1} for i in range(100)],
+               [{'id': 100, 'tag_name': 'v1.0.0', 'draft': False, 'prerelease': False}]]
+        assets = [[gh_asset(f'x{i}') for i in range(100)], [gh_asset('app.deb', n=1)]]
+        calls = stub_gh(self, {'releases/100/assets': [json.dumps(assets), '', 0],
+                               '--paginate --slurp repos/o/app/releases?per_page=100': [json.dumps(rel), '', 0]})
+        got = publish.GitHubSource().releases('o/app')
+        self.assertEqual(len(got), 101)
+        self.assertEqual((got[1]['full'], got[100]['tag'], got[100]['full']), (False, 'v1.0.0', True))
+        with open(calls) as f:
+            self.assertEqual(len(f.read().splitlines()), 1)  # no asset list read yet
+        self.assertEqual(got[100]['assets']['app.deb']['url'], 'u1')
+        self.assertEqual(len(got[100]['assets']), 101)
+        with open(calls) as f:
+            self.assertEqual(len(f.read().splitlines()), 2)  # read once
 
 
 class Planned(unittest.TestCase):

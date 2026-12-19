@@ -55,6 +55,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+from collections.abc import Mapping
 
 TAG = re.compile(r'^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 PACKAGE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
@@ -142,15 +143,21 @@ def load_config(path):
 # --- where releases come from --------------------------------------------------------------------------------------
 
 class GitHubSource:
-    """Public releases on GitHub, read with gh (GH_TOKEN) and downloaded with curl."""
+    """Public releases on GitHub, read with gh (GH_TOKEN) and downloaded with curl. Every list is read to its last page,
+    and a release's assets from its own assets list when first asked for, since a release can hold more than 100."""
+
+    def _all(self, path):
+        return [x for page in json.loads(out(['gh', 'api', '--paginate', '--slurp', path])) for x in page]
+
+    def _assets(self, repo, release_id):
+        return {a['name']: {'url': a['browser_download_url'], 'digest': a.get('digest'), 'size': a.get('size'),
+                            'uploaded': a.get('state') == 'uploaded'}
+                for a in self._all(f'repos/{repo}/releases/{int(release_id)}/assets?per_page=100')}
 
     def releases(self, repo):
-        data = json.loads(out(['gh', 'api', f'repos/{repo}/releases?per_page=100']))
         return [{'tag': r['tag_name'], 'full': not r['draft'] and not r['prerelease'],
-                 'assets': {a['name']: {'url': a['browser_download_url'], 'digest': a.get('digest'),
-                                        'size': a.get('size'), 'uploaded': a.get('state') == 'uploaded'}
-                            for a in r['assets']}}
-                for r in data]
+                 'assets': Lazy(lambda r=r: self._assets(repo, r['id']))}
+                for r in self._all(f'repos/{repo}/releases?per_page=100')]
 
     def fetch(self, asset, dest):
         run(['curl', '-fsSL', '--retry', '3', '--proto', '=https', '--proto-redir', '=https', '-o', dest, asset['url']])
@@ -162,11 +169,8 @@ class GitHubSource:
             if '404' in r.stderr or 'Not Found' in r.stderr:
                 return None
             die(f'reading {repo} release {tag}: {r.stderr.strip()}')
-        for a in json.loads(r.stdout)['assets']:
-            if a['name'] == name and a.get('state') == 'uploaded':
-                return {'url': a['browser_download_url'], 'digest': a.get('digest'), 'size': a.get('size'),
-                        'uploaded': True}
-        return None
+        asset = self._assets(repo, json.loads(r.stdout)['id']).get(name)
+        return asset if asset and asset['uploaded'] else None
 
     def attach(self, repo, tag, path, title, site_url):
         if subprocess.run(['gh', 'release', 'view', tag, '-R', repo], capture_output=True).returncode == 0:
@@ -175,6 +179,27 @@ class GitHubSource:
             run(['gh', 'release', 'create', tag, path, '-R', repo, '--title', title, '--latest=false',
                  '--notes', f'The signed .rpm that {site_url} serves for this release. '
                             'Made once by the publish workflow; never replaced.'])
+
+
+class Lazy(Mapping):
+    """A mapping read only when first used: GitHubSource's assets of a release."""
+
+    def __init__(self, load):
+        self._load, self._items = load, None
+
+    def _get(self):
+        if self._items is None:
+            self._items = self._load()
+        return self._items
+
+    def __getitem__(self, key):
+        return self._get()[key]
+
+    def __iter__(self):
+        return iter(self._get())
+
+    def __len__(self):
+        return len(self._get())
 
 
 class LocalSource:

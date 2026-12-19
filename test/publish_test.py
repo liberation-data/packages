@@ -161,7 +161,7 @@ class SelectReleases(unittest.TestCase):
 
     def select(self, releases, require_tag=None, exclude=()):
         product = {'package': 'app', 'repo': 'o/app', 'deb_asset': 'a.deb', 'rpm_asset': 'a.rpm',
-                   'exclude': set(exclude)}
+                   'exclude': set(exclude), 'tags': (), 'gate': ()}
         source = type('S', (), {'releases': lambda self, repo: releases})()
         require = {'package': 'app', 'repo': 'o/app', 'tag': require_tag} if require_tag else None
         return [c[0] for c in publish.select_releases({'keep': 2}, product, source, 'cache', require)]
@@ -275,7 +275,7 @@ class Planned(unittest.TestCase):
     within `keep`, whose assets have the digests GitHub gives, or nothing is signed."""
 
     cfg = {'keep': 1, 'products': [{'package': 'app', 'repo': 'o/app', 'deb_asset': 'a.deb', 'rpm_asset': 'a.rpm',
-                                    'exclude': set()}]}
+                                    'exclude': set(), 'tags': (), 'gate': ()}]}
 
     @staticmethod
     def source(full=True):
@@ -338,7 +338,8 @@ class LoadConfig(unittest.TestCase):
                  'a product of this repository'),
                 (self.good + 'obsoletes = ["old"]\n' + self.product.replace('"app"', '"app2"').replace('o/app', 'o/app2')
                  + 'obsoletes = ["old"]\n', "another product's too"),
-                (twice, 'listed once'),
+                (twice, 'their tags could match the same release'),
+                (self.good + self.product, 'listed once'),
                 (self.good.replace('[site]', '[place]'), 'needs a [site] table'),
                 (self.good.replace('slug = "example"', 'slug = "../x"'), 'site.slug'),
                 (self.good.replace('name = "Example"', 'name = "<b>"'), 'site.name'),
@@ -351,9 +352,9 @@ class LoadConfig(unittest.TestCase):
 CFG = {'owner': 'o', 'packages_repo': 'packages', 'keep': 2, 'name': 'Example', 'slug': 'example',
        'url': 'https://packages.example.com',
        'products': [{'package': 'app', 'repo': 'o/app', 'deb_asset': 'app.deb', 'rpm_asset': 'app.rpm', 'exclude': set(),
-                     'obsoletes': frozenset({'old-app'})},
+                     'obsoletes': frozenset({'old-app'}), 'tags': (), 'gate': ()},
                     {'package': 'kit', 'repo': 'o/kit', 'deb_asset': 'kit.deb', 'rpm_asset': 'kit.rpm',
-                     'exclude': {'v0.9.0'}, 'obsoletes': frozenset()}]}
+                     'exclude': {'v0.9.0'}, 'obsoletes': frozenset(), 'tags': (), 'gate': ()}]}
 
 
 def record(package='app', version='1.0.0', **change):
@@ -795,6 +796,258 @@ class Workflow(unittest.TestCase):
         self.assertIn('path: ${{ runner.temp }}/records\n', job.split('name: The signing key')[0])
         self.assertTrue(job.rstrip().endswith('name: site\n          path: site\n          retention-days: 14\n'
                                               '          if-no-files-found: error'))
+
+
+class Lines(unittest.TestCase):
+    """A product per line (fornax4j-0.4, fornax4j-0.5), each with its own tags: one repository's releases split between
+    them, never a release claimed by two, and a former name never a line's."""
+
+    head = LoadConfig.head
+
+    @staticmethod
+    def entry(package, tags=None, repo='o/fx', extra=''):
+        t = f'tags = "{tags}"\n' if tags else ''
+        return (f'[[product]]\npackage = "{package}"\nrepo = "{repo}"\ndeb_asset = "fx.deb"\nrpm_asset = "fx.rpm"\n'
+                f'{t}{extra}')
+
+    def load(self, text):
+        return LoadConfig.load(self, text)
+
+    def test_good(self):
+        cfg = self.load(self.head + self.entry('fx-0.4', 'v0.4.*', extra='gate = ["downstream/a", "downstream/b"]\n')
+                        + self.entry('fx-0.5', 'v0.5.*') + self.entry('app', repo='o/app', extra='obsoletes = ["fx-old"]\n'))
+        fx4, fx5, app = cfg['products']
+        self.assertEqual((fx4['tags'], fx4['gate'], fx5['tags'], fx5['gate'], app['tags']),
+                         ((0, 4), ('downstream/a', 'downstream/b'), (0, 5), (), ()))
+        self.assertEqual([publish.in_tags(fx4, t) for t in ('v0.4.0', 'v0.4.12', 'v0.5.0', 'v0.40.0', 'v1.4.0', 'v0.4')],
+                         [True, True, False, False, False, False])
+        self.assertTrue(publish.in_tags(app, 'v9.9.9'))
+        self.assertEqual(self.load(self.head + self.entry('kit', 'v1.*', repo='o/kit') + self.entry('kit2', 'v2.*',
+                                                                                                  repo='o/kit'))
+                         ['products'][1]['tags'], (2,))
+
+    def test_refusals(self):
+        h, e = self.head, self.entry
+        for text, why in (
+                (h + e('fx-0.4'), 'tags must be'),                                 # a line needs its tags
+                (h + e('fx-0.4', 'v0.5.*'), 'tags must be "v0.4.*"'),
+                (h + e('fx-0.4', 'v0.*'), 'tags must be "v0.4.*"'),
+                (h + e('fx', 'v0.4.1'), 'tags must be'),
+                (h + e('fx', '0.4.*'), 'tags must be'),
+                (h + e('fx', 'v0.4.*.*'), 'tags must be'),
+                (h + e('fx', 'v00.4.*'), 'tags must be'),
+                (h + e('fx-0.4', 'v0.4.*') + e('fx-0.04', 'v0.4.*'), 'not a valid package name'),
+                (h + e('fx', 'v0.*') + e('fx2', 'v0.4.*'), 'their tags could match the same release'),
+                (h + e('fx-0.4', 'v0.4.*') + e('fx2', 'v0.4.*'), 'their tags could match the same release'),
+                (h + e('fx', None) + e('fx2', 'v1.*'), 'their tags could match the same release'),
+                (h + e('fx-0.4', 'v0.4.*') + e('fx', 'v1.*', repo='o/other'), 'a line of it'),
+                (h + e('fx-0.4', 'v0.4.*') + e('app', repo='o/app', extra='obsoletes = ["fx"]\n'), 'a product of this'),
+                (h + e('fx-0.4', 'v0.4.*') + e('app', repo='o/app', extra='obsoletes = ["fx-0.3"]\n'), 'obsoletes must be'),
+                (h + e('a.b'), 'not a valid package name'),
+                (h + e('fx-0.4.1', 'v0.4.*'), 'not a valid package name'),
+                (h.replace('slug = "example"', 'slug = "ex-1.0"') + e('fx'), 'site.slug'),
+                (h + e('fx', extra='gate = "downstream/a"\n'), 'gate must be'),
+                (h + e('fx', extra='gate = ["downstream/a", "downstream/a"]\n'), 'gate must be'),
+                (h + e('fx', extra='gate = ["has space"]\n'), 'gate must be'),
+                (h + e('fx', extra='gate = [""]\n'), 'gate must be')):
+            with self.subTest(why=why, text=text[len(h):][:90]):
+                assert_dies(self, why, self.load, text)
+
+    def test_a_line_package_provides_only_its_own_name(self):
+        cfg = {**CFG, 'products': [{**CFG['products'][1], 'package': 'kit-0.4', 'repo': 'o/kit', 'tags': (0, 4)}]}
+
+        def rec(version='0.4.6', **change):
+            x = record('kit', version, **{'rpm.requires': [], 'deb.Depends': [], **change})
+            x['package'] = x['rpm']['name'] = x['deb']['Package'] = 'kit-0.4'
+            x['rpm']['provides'] = [f'kit-0.4 = {version}-1']
+            x['deb']['Provides'] = []
+            return x
+
+        publish.check_records(cfg, [rec()])
+        for key, value in (('rpm.provides', ['kit-0.4-0.4 = 0.4.6-1']), ('rpm.provides', ['kit-0.4 = 0.4.6-1', 'kit = 0.4.6-1']),
+                           ('deb.Provides', ['kit-0.4-0.4 (= 0.4.6)'])):
+            with self.subTest(value=value):
+                x = rec()
+                x[key.split('.')[0]][key.split('.')[1]] = value
+                with self.assertRaisesRegex(publish.Check, 'Provides'):
+                    publish.check_records(cfg, [x])
+        with self.assertRaisesRegex(publish.Check, 'not a publishable'):
+            publish.check_records(cfg, [rec('0.5.0')])     # another line's release, though named for this one
+
+
+class GateSource:
+    """A source whose releases' commits carry the statuses given, per tag (None: no such tag)."""
+
+    def __init__(self, statuses):
+        self._statuses = statuses
+
+    def statuses(self, repo, tag):
+        return self._statuses.get(tag)
+
+
+class Gate(unittest.TestCase):
+    """A product's gate: each status it names is success on the release's commit, or the release is skipped; the
+    release a dispatch names fails the run; and the keyed jobs read the statuses again themselves."""
+
+    product = {**CFG['products'][0], 'gate': ('downstream/a', 'downstream/b')}
+
+    def test_check_gate(self):
+        ok = {'downstream/a': 'success', 'downstream/b': 'success', 'other': 'failure'}
+        publish.check_gate(self.product, GateSource({'v1.0.0': ok}), 'v1.0.0', 'o/app v1.0.0')
+        publish.check_gate({**self.product, 'gate': ()}, GateSource({}), 'v1.0.0', 'x')   # no gate: not even read
+        for states, why in (({**ok, 'downstream/b': 'failure'}, r'downstream/b is failure'),
+                            ({**ok, 'downstream/a': 'pending'}, r'downstream/a is pending'),
+                            ({'downstream/a': 'success'}, r'downstream/b is missing'),
+                            ({}, r'downstream/a is missing, downstream/b is missing'),
+                            (None, "no tag v1.0.0")):
+            with self.subTest(why=why):
+                with self.assertRaisesRegex(publish.Check, why):
+                    publish.check_gate(self.product, GateSource({'v1.0.0': states}), 'v1.0.0', 'o/app v1.0.0')
+
+    def test_a_release_that_fails_its_gate_is_skipped_and_a_required_one_fails_the_run(self):
+        sel = SelectReleases()
+        sel.setUp()
+        self.addCleanup(sel.doCleanups)
+        ok = {'downstream/a': 'success', 'downstream/b': 'success'}
+        statuses = {'v1.0.0': ok, 'v1.1.0': {**ok, 'downstream/a': 'failure'}, 'v1.2.0': {'downstream/b': 'success'}}
+        releases = [SelectReleases.rel(t) for t in statuses]
+        source = type('S', (GateSource,), {'releases': lambda self, repo: releases})(statuses)
+        product = {**self.product, 'deb_asset': 'a.deb', 'rpm_asset': 'a.rpm'}
+
+        def select(tag=None):
+            require = {'package': 'app', 'repo': 'o/app', 'tag': tag} if tag else None
+            return [c[0] for c in publish.select_releases({'keep': 2}, product, source, 'cache', require)]
+
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(select(), ['v1.0.0'])
+        self.assertIn('v1.2.0: its gate has not passed (downstream/a is missing): not published', log.getvalue())
+        self.assertIn('v1.1.0: its gate has not passed (downstream/a is failure): not published', log.getvalue())
+        assert_dies(self, 'its gate has not passed', select, 'v1.1.0')
+
+    def test_the_keyed_jobs_read_the_gate_again(self):
+        cfg = {**CFG, 'products': [self.product, CFG['products'][1]]}
+        served = Served()
+        served.setUp()
+
+        class S(type(served.source())):
+            def statuses(self, repo, tag):
+                return {'downstream/a': 'success', 'downstream/b': 'failure'}
+        assert_dies(self, 'downstream/b is failure', publish.check_served, cfg, [record()], S())
+        planned = Planned()
+        src = type('P', (type(planned.source()),), {'statuses': lambda self, repo, tag: {}})()
+        assert_dies(self, 'downstream/a is missing', publish.planned, {**Planned.cfg, 'products': [
+            {**Planned.cfg['products'][0], 'gate': ('downstream/a',)}]}, planned.plan(), src)
+
+    def test_statuses_from_github(self):
+        # A lightweight tag names its commit; an annotated one names a tag object, followed to its commit. The combined
+        # status lists each context's latest first, on every page.
+        commit, tagobj = 'c' * 40, 't' * 40
+        pages = [{'statuses': [{'context': 'downstream/a', 'state': 'success'}, {'context': 'x', 'state': 'failure'}]},
+                 {'statuses': [{'context': 'downstream/a', 'state': 'failure'}, {'context': 'downstream/b', 'state': 'success'}]}]
+        for ref in ({'object': {'type': 'commit', 'sha': commit}}, {'object': {'type': 'tag', 'sha': tagobj}}):
+            with self.subTest(kind=ref['object']['type']):
+                stub_gh(self, {'repos/o/fx/git/ref/tags/v1.0.0': [json.dumps(ref), '', 0],
+                               f'repos/o/fx/git/tags/{tagobj}': [json.dumps({'object': {'type': 'commit', 'sha': commit}}), '', 0],
+                               f'--paginate --slurp repos/o/fx/commits/{commit}/status?per_page=100': [json.dumps(pages), '', 0]})
+                self.assertEqual(publish.GitHubSource().statuses('o/fx', 'v1.0.0'),
+                                 {'downstream/a': 'success', 'x': 'failure', 'downstream/b': 'success'})
+        stub_gh(self, {'repos/o/fx/git/ref/tags/v1.0.0': ['', 'gh: Not Found (HTTP 404)', 1]})
+        self.assertIsNone(publish.GitHubSource().statuses('o/fx', 'v1.0.0'))
+        stub_gh(self, {'repos/o/fx/git/ref/tags/v1.0.0': ['', 'HTTP 502: Bad Gateway', 1]})
+        assert_dies(self, 'reading o/fx tag v1.0.0', publish.GitHubSource().statuses, 'o/fx', 'v1.0.0')
+        stub_gh(self, {'repos/o/fx/git/ref/tags/v1.0.0': [json.dumps({'object': {'type': 'tree', 'sha': commit}}), '', 0]})
+        assert_dies(self, 'does not name a commit', publish.GitHubSource().statuses, 'o/fx', 'v1.0.0')
+
+    def test_local_statuses(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(os.path.join(d, 'o/fx/v1.0.0'))
+        os.makedirs(os.path.join(d, 'o/fx/v1.1.0'))
+        with open(os.path.join(d, 'o/fx/v1.0.0/STATUSES'), 'w') as f:
+            json.dump({'downstream/a': 'success'}, f)
+        src = publish.LocalSource(d)
+        self.assertEqual([src.statuses('o/fx', t) for t in ('v1.0.0', 'v1.1.0', 'v2.0.0')],
+                         [{'downstream/a': 'success'}, {}, None])
+        self.assertEqual(src.releases('o/fx')[0]['assets'], {})   # STATUSES is not an asset
+
+
+class Dependencies(unittest.TestCase):
+    """A dependency on this repository's packages is met by a record served with it, at a satisfying version, in one
+    of the two forms apt and dnf read alike: name, or name >= X.Y.Z."""
+
+    kit = record('kit', '0.4.6', **{'rpm.requires': [], 'deb.Depends': []})
+
+    def unmet(self, *records, cfg=CFG):
+        return publish.unmet_dependencies(cfg, list(records))
+
+    def test_met(self):
+        self.assertEqual(self.unmet(record(), self.kit), {})          # kit-0.4 >= 0.4.6, the kit line's provide
+        for key, value in (('rpm.requires', ['kit', 'kit-0.4', 'kit(x86-64) >= 0.4.0', '(kit-0.4 >= 0.4.6 or other)']),
+                           ('deb.Depends', ['kit', 'kit-0.4 (>= 0.4.6)', 'kit:any (>= 0.4.0)', 'libc6 (<< 9)'])):
+            with self.subTest(value=value):
+                self.assertEqual(self.unmet(record(**{key: value}), self.kit), {})
+
+    def test_unmet(self):
+        old_kit = record('kit', '0.4.5', **{'rpm.requires': [], 'deb.Depends': []})
+        for records, key, why in (
+                ((record(),), 'rpm', 'no release published with it provides'),            # kit not served at all
+                ((record(), old_kit), 'rpm', "'kit-0.4 >= 0.4.6', which no release"),       # served, too old
+                ((record(**{'rpm.requires': ['kit-0.5']}), self.kit), 'rpm', "'kit-0.5'"),   # another line
+                ((record(**{'rpm.requires': ['(kit-0.4 >= 0.4.9 or other)']}), self.kit), 'rpm', 'kit-0.4 >= 0.4.9'),
+                ((record(**{'rpm.requires': ['kit = 0.4.6']}), self.kit), 'rpm', 'only "name" or "name >= X.Y.Z"'),
+                ((record(**{'rpm.requires': ['kit-0.4 >= 0.4']}), self.kit), 'rpm', 'only "name" or'),
+                ((record(**{'rpm.requires': ['kit-0.4 >= 0:0.4.6']}), self.kit), 'rpm', 'only "name" or'),
+                ((record(**{'rpm.requires': ['kit-0.4 >= 0.4.6-1']}), self.kit), 'rpm', 'only "name" or'),
+                ((record(**{'rpm.requires': [], 'deb.Depends': ['kit-0.4 (<< 0.5.0)']}), self.kit), 'deb', 'only "name"'),
+                ((record(**{'rpm.requires': [], 'deb.Pre-Depends': ['kit (>= 0.4.7)']}), self.kit), 'deb', r'kit \(>= 0.4.7\)'),
+                # An unversioned .deb Provides meets only an unversioned dependency, as apt has it.
+                ((record(**{'rpm.requires': []}), {**self.kit, 'deb': {**self.kit['deb'], 'Provides': ['kit-0.4']}}),
+                 'deb', 'kit-0.4 \\(>= 0.4.6\\)')):
+            with self.subTest(why=why):
+                got = self.unmet(*records)
+                self.assertEqual(list(got), [('app', '1.0.0')])
+                self.assertRegex(got[('app', '1.0.0')], why)
+
+    def test_line_packages(self):
+        cfg = {**CFG, 'products': [CFG['products'][0], {**CFG['products'][1], 'package': 'kit-0.4', 'tags': (0, 4)}]}
+        kit = {**self.kit, 'package': 'kit-0.4', 'rpm': {**self.kit['rpm'], 'name': 'kit-0.4', 'provides': ['kit-0.4 = 0.4.6-1']},
+               'deb': {**self.kit['deb'], 'Package': 'kit-0.4', 'Provides': []}}
+        app = record(**{'rpm.requires': ['kit-0.4 >= 0.4.6'], 'deb.Depends': ['kit-0.4 (>= 0.4.6)']})
+        self.assertEqual(self.unmet(app, kit, cfg=cfg), {})
+        self.assertEqual(list(self.unmet(record(**{'rpm.requires': ['kit-0.4 >= 0.4.7']}), kit, cfg=cfg)), [('app', '1.0.0')])
+        # kit is not this repository's name here (only kit-0.4 is), so a dependency on it is the distribution's.
+        self.assertEqual(self.unmet(record(**{'rpm.requires': ['kit >= 9.0.0'], 'deb.Depends': []}), kit, cfg=cfg), {})
+
+    def test_the_check_step_drops_until_every_dependency_is_met(self):
+        # app needs kit-0.4 >= 0.4.6; kit 0.4.6 needs lib, which isn't served: kit goes, then app with it.
+        cfg = {**CFG, 'products': CFG['products'] + [{**CFG['products'][1], 'package': 'lib', 'repo': 'o/lib'}]}
+        kit = record('kit', '0.4.6', **{'rpm.requires': ['lib'], 'deb.Depends': []})
+        chosen = [(cfg['products'][0], 'v1.0.0', 'd', 'r', {}, record()), (cfg['products'][1], 'v0.4.6', 'd', 'r', {}, kit)]
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            self.assertEqual(publish.served_together(cfg, chosen, None), [])
+        self.assertIn("o/kit v0.4.6: it depends on 'lib'", log.getvalue())
+        self.assertIn("o/app v1.0.0: it depends on 'kit-0.4 >= 0.4.6'", log.getvalue())
+        assert_dies(self, "it depends on 'kit-0.4 >= 0.4.6'", publish.served_together, cfg, chosen,
+                    {'package': 'app', 'repo': 'o/app', 'tag': 'v1.0.0'})
+
+    def test_sign_index_refuses_an_unmet_dependency(self):
+        si = SignIndex()
+        si.setUp()
+        self.addCleanup(shutil.rmtree, si.dir)
+        records = os.path.join(si.dir, 'records.json')
+        with open(records, 'w') as f:
+            json.dump({'records': [record()]}, f)
+        assert_dies(self, 'app 1.0.0: it depends on', publish.sign_index_step, CFG, records, None,
+                    os.path.join(si.dir, 'out'), 'https://github.com', CFG['url'], si.setup, si.key, '0' * 40)
+
+
+class Redirects(unittest.TestCase):
+    def test_one_line_a_repository(self):
+        cfg = {**CFG, 'products': CFG['products'] + [{**CFG['products'][1], 'package': 'kit2', 'tags': (2,)}]}
+        setup = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup')
+        lines = publish.setup_files(cfg, setup, CFG['url'], 'https://github.com', '0' * 40)['_redirects'].splitlines()[1:]
+        self.assertEqual(lines, ['/deb/pool/app/:tag/:file https://github.com/o/app/releases/download/:tag/:file 302',
+                                 '/deb/pool/kit/:tag/:file https://github.com/o/kit/releases/download/:tag/:file 302'])
 
 
 if __name__ == '__main__':

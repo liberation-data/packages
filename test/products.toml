@@ -1,5 +1,5 @@
-# The allowlist for test/e2e.sh: two dummy products served by the local stand-ins, liberation-data/selftest and
-# liberation-data/selftest-app, whose packages depend on the first's line (ld-selftest-1.0) by name and version.
+# The allowlist for test/e2e.sh: dummy products served by the local stand-ins, liberation-data/selftest and
+# liberation-data/selftest-app, whose packages depend on the first's line (ld-selftest-1.0) by name and version, and the lines below.
 owner = "liberation-data"
 packages_repo = "packages"
 keep = 3
@@ -22,3 +22,21 @@ package = "ld-selftest-app"
 repo = "liberation-data/selftest-app"
 deb_asset = "ld-selftest-app-linux-amd64.deb"
 rpm_asset = "ld-selftest-app-linux-x86_64.rpm"
+
+# One repository, a package per line (as fornax4j-0.4 and fornax4j-0.5 are): ld-line-1.0 takes the v1.0.* releases,
+# behind a gate of two commit statuses (a tag folder's STATUSES), and ld-line-2.0 the v2.0.* ones, which depend on
+# ld-line-1.0.
+[[product]]
+package = "ld-line-1.0"
+repo = "liberation-data/selftest-lines"
+deb_asset = "ld-line-linux-amd64.deb"
+rpm_asset = "ld-line-linux-x86_64.rpm"
+tags = "v1.0.*"
+gate = ["downstream/a", "downstream/b"]
+
+[[product]]
+package = "ld-line-2.0"
+repo = "liberation-data/selftest-lines"
+deb_asset = "ld-line-linux-amd64.deb"
+rpm_asset = "ld-line-linux-x86_64.rpm"
+tags = "v2.0.*"

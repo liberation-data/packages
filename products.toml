@@ -8,6 +8,12 @@
 #              under `owner`: the apt redirects (_redirects) send /deb/pool/<repo name>/<tag>/<file> to it.
 # - deb_asset, rpm_asset: the release assets' names, exactly.
 # - exclude:   tags never to publish (a pulled release). The releases themselves are left as they are.
+# - tags:      which of the repo's releases are this product's: "vX.Y.*" or "vX.*" (none: all of them). A package named
+#              for a line (fornax4j-0.4: a name's one dot is its line) must have its line's, "v0.4.*". One repo may be
+#              listed once a line, as long as no release could match two entries' tags.
+# - gate:      commit statuses (as "downstream/worlds-voice") that must all be success on the release's commit before it
+#              is published. Until they are, the release is skipped and the ones before it stay served; a dispatch that
+#              names it fails. The check job and the keyed jobs each read the statuses from GitHub themselves.
 # - obsoletes: the product's former package names, exactly (a rename): the .rpm may name them in Obsoletes and Conflicts
 #              and the .deb in Conflicts, Breaks and Replaces, unversioned. Nothing else, not even the package itself:
 #              a package here otherwise obsoletes, conflicts with, breaks and replaces nothing. A former name is no product's, and only one product's former
@@ -54,12 +60,17 @@ deb_asset = "liberation-mail-linux-amd64.deb"
 rpm_asset = "liberation-mail-linux-x86_64.rpm"
 exclude = []
 
-# Fornax4j: the shared model server, packaged on its own (fornax4j#1024), which the apps' packages depend on
-# (fornax4j >= X). No release carries these assets yet, so the indexes list none until one does; change the asset
-# names here if Fornax names them differently.
+# Fornax4j: the shared model server, packaged on its own (fornax4j#1024, fornax4j#1060), one package per compatibility
+# line, installed side by side: fornax4j-0.4 takes the v0.4.* releases, and a later line (fornax4j-0.5, tags v0.5.*) is a
+# new entry here, with its own three releases kept. Apps depend on a line (Requires: fornax4j-0.4 >= 0.4.6). Its gate:
+# a release is published only once Worlds' tests have passed on its commit (embabel/worlds#5429): worlds-voice from
+# the GPU machine, worlds-install from Worlds' own CI. No release carries these assets yet, so the indexes list none
+# until one does.
 [[product]]
-package = "fornax4j"
+package = "fornax4j-0.4"
 repo = "liberation-data/fornax4j"
 deb_asset = "fornax4j-linux-amd64.deb"
 rpm_asset = "fornax4j-linux-x86_64.rpm"
+tags = "v0.4.*"
+gate = ["downstream/worlds-voice", "downstream/worlds-install"]
 exclude = []

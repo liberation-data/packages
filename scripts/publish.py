@@ -3,7 +3,9 @@
 signed dnf and apt indexes, the public key and the setup files. The packages themselves stay on GitHub Releases.
 
 Every run rebuilds everything from the allowlist (products.toml): for each product, its newest `keep` full releases
-(vX.Y.Z, not drafts or pre-releases, not excluded) whose .deb and .rpm pass the checks below. So a run that a newer
+(vX.Y.Z of its tags, not drafts or pre-releases, not excluded, its gate's commit statuses all success) whose .deb and
+.rpm pass the checks below, and whose dependencies on this repository's packages are met by the releases published
+with them (unmet_dependencies). So a run that a newer
 one cancelled loses no packages (only its failure on a release it was asked to publish), and the indexes never depend
 on what an earlier run did.
 
@@ -59,7 +61,13 @@ import tomllib
 from collections.abc import Mapping
 
 TAG = re.compile(r'^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
-PACKAGE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
+# A package name: lower case letters, digits and hyphens, and a line's name ends -<major>.<minor> (fornax4j-0.4), the
+# one place a dot may be. A former name and the site's slug never have one, so neither can be a line's name.
+PLAIN_NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
+PACKAGE = re.compile(r'^(?=[a-z0-9.-]{1,63}$)[a-z0-9][a-z0-9-]*(?:-(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$')
+LINE = re.compile(r'^(?P<base>[a-z0-9][a-z0-9-]*)-(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)$')
+TAGS = re.compile(r'^v(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?\.\*$')   # a product's releases: v0.4.* or v1.*
+CONTEXT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$')      # a commit status a gate names
 NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$')
 FPR = re.compile(r'^[0-9A-F]{40}$')
 URL = re.compile(r'^https://[A-Za-z0-9.-]+(:\d+)?$')
@@ -113,7 +121,7 @@ def load_config(path):
     name, slug, url = site.get('name'), site.get('slug'), site.get('url')
     if not (isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 .-]{0,40}', name)):
         die(f'{path}: site.name must be a short plain name, such as "Liberation Data"')
-    if not (isinstance(slug, str) and PACKAGE.match(slug)):
+    if not (isinstance(slug, str) and PLAIN_NAME.match(slug)):
         die(f'{path}: site.slug must be lower case letters, digits and hyphens, such as "liberation-data"')
     if not (isinstance(url, str) and URL.match(url)):
         die(f'{path}: site.url must be https://host, no path')
@@ -121,7 +129,7 @@ def load_config(path):
     for p in cfg.get('product', []):
         pkg, repo = p.get('package'), p.get('repo')
         deb, rpm, exclude = p.get('deb_asset'), p.get('rpm_asset'), p.get('exclude', [])
-        obsoletes = p.get('obsoletes', [])
+        obsoletes, tags, gate = p.get('obsoletes', []), p.get('tags'), p.get('gate', [])
         if not (isinstance(pkg, str) and PACKAGE.match(pkg)):
             die(f'{path}: package {pkg!r} is not a valid package name')
         if not (isinstance(repo, str) and repo.count('/') == 1 and repo.split('/')[0] == owner
@@ -134,23 +142,60 @@ def load_config(path):
             die(f'{path}: {pkg}: deb_asset must end .deb and rpm_asset .rpm')
         if not (isinstance(exclude, list) and all(isinstance(t, str) and TAG.match(t) for t in exclude)):
             die(f'{path}: {pkg}: exclude must be a list of vX.Y.Z tags')
-        if not (isinstance(obsoletes, list) and all(isinstance(o, str) and PACKAGE.match(o) and o != pkg
+        if not (isinstance(obsoletes, list) and all(isinstance(o, str) and PLAIN_NAME.match(o) and o != pkg
                                                     for o in obsoletes)):
             die(f'{path}: {pkg}: obsoletes must be a list of other package names (the product\'s former names)')
-        if pkg in seen or repo in {q['repo'] for q in products}:
-            die(f'{path}: {pkg}: each package and each repo may be listed once')
+        prefix = tags_prefix(path, pkg, tags)
+        if not (isinstance(gate, list) and len(gate) <= 10 and len(set(gate)) == len(gate)
+                and all(isinstance(c, str) and CONTEXT.match(c) for c in gate)):
+            die(f'{path}: {pkg}: gate must be a list of commit status names, such as "downstream/worlds-voice"')
+        if pkg in seen:
+            die(f'{path}: {pkg}: each package may be listed once')
+        # Two entries of one repo (one per line) must never both claim a release: a tag one's tags match, the other's
+        # never do. With tags only vX.* or vX.Y.*, that is exact: neither prefix is the other's.
+        for q in products:
+            if q['repo'] == repo and q['tags'][:len(prefix)] == prefix[:len(q['tags'])]:
+                die(f'{path}: {pkg}: {repo} is also {q["package"]}\'s, and their tags could match the same release: '
+                    f'give each its own line (tags = "vX.Y.*")')
         seen.add(pkg)
         products.append({'package': pkg, 'repo': repo, 'deb_asset': deb, 'rpm_asset': rpm, 'exclude': set(exclude),
-                         'obsoletes': frozenset(obsoletes)})
+                         'obsoletes': frozenset(obsoletes), 'tags': prefix, 'gate': tuple(gate)})
     names = {q['package'] for q in products}
+    bases = {LINE.match(q['package'])['base'] for q in products if LINE.match(q['package'])}
     for q in products:
-        if q['obsoletes'] & names:
-            die(f'{path}: {q["package"]}: obsoletes names {sorted(q["obsoletes"] & names)}, a product of this repository')
+        # A product named fornax4j would provide fornax4j-0.4, its line, as the line's own package fornax4j-0.4 does:
+        # which one a dependency gets would be the client's choice.
+        if q['package'] in bases:
+            die(f'{path}: {q["package"]}: a line of it ({q["package"]}-X.Y) is a product too; name each line instead')
+        if q['obsoletes'] & (names | bases):
+            die(f'{path}: {q["package"]}: obsoletes names {sorted(q["obsoletes"] & (names | bases))}, a product of this '
+                f'repository')
         # Two products obsoleting one name would each replace it: which one dnf installs is libsolv's choice, not ours.
         if any(q['obsoletes'] & o['obsoletes'] for o in products if o is not q):
             die(f'{path}: {q["package"]}: a former name in obsoletes is another product\'s too')
     return {'owner': owner, 'packages_repo': packages_repo, 'keep': keep, 'products': products,
             'name': name, 'slug': slug, 'url': url}
+
+
+def tags_prefix(path, pkg, tags):
+    """A product's tags (v0.4.* or v1.*; none: every release) as the version prefix they match: (0, 4), (1,) or ().
+    A line's package (fornax4j-0.4) must have its own line's tags, so it never takes another line's release."""
+    line = LINE.match(pkg)
+    if tags is None and not line:
+        return ()
+    m = TAGS.match(tags) if isinstance(tags, str) else None
+    if not m:
+        die(f'{path}: {pkg}: tags must be "vX.*" or "vX.Y.*"' + (' (a line\'s package needs its line\'s)' if line else ''))
+    prefix = tuple(int(x) for x in m.groups() if x is not None)
+    if line and prefix != (int(line['major']), int(line['minor'])):
+        die(f'{path}: {pkg}: tags must be "v{line["major"]}.{line["minor"]}.*", its line\'s')
+    return prefix
+
+
+def in_tags(product, tag):
+    """Whether vX.Y.Z `tag` is one of the product's releases (its tags)."""
+    m = TAG.match(tag)
+    return bool(m) and tuple(int(x) for x in m.groups())[:len(product['tags'])] == product['tags']
 
 
 # --- where releases come from --------------------------------------------------------------------------------------
@@ -185,6 +230,30 @@ class GitHubSource:
         asset = self._assets(repo, json.loads(r.stdout)['id']).get(name)
         return asset if asset and asset['uploaded'] else None
 
+    def statuses(self, repo, tag):
+        """The commit statuses on the commit `tag` names, the latest of each context: {context: state}; or None when
+        there is no such tag. An annotated tag is followed to its commit."""
+        r = subprocess.run(['gh', 'api', f'repos/{repo}/git/ref/tags/{tag}'], capture_output=True, text=True)
+        if r.returncode != 0:
+            if '404' in r.stderr or 'Not Found' in r.stderr:
+                return None
+            die(f'reading {repo} tag {tag}: {r.stderr.strip()}')
+        obj = json.loads(r.stdout)['object']
+        for _ in range(5):
+            if obj.get('type') != 'tag':
+                break
+            obj = json.loads(out(['gh', 'api', f'repos/{repo}/git/tags/{obj["sha"]}']))['object']
+        sha = obj.get('sha', '')
+        if obj.get('type') != 'commit' or not re.fullmatch(r'[0-9a-f]{40}', sha):
+            die(f'{repo} tag {tag} does not name a commit')
+        # The combined status lists the latest status of each context, newest first.
+        pages = json.loads(out(['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/commits/{sha}/status?per_page=100']))
+        states = {}
+        for page in pages:
+            for st in page.get('statuses', []):
+                states.setdefault(st['context'], st['state'])
+        return states
+
     def attach(self, repo, tag, path, title, site_url):
         if subprocess.run(['gh', 'release', 'view', tag, '-R', repo], capture_output=True).returncode == 0:
             run(['gh', 'release', 'upload', tag, path, '-R', repo])
@@ -217,7 +286,9 @@ class Lazy(Mapping):
 
 class LocalSource:
     """A directory standing in for GitHub, for the tests: <root>/<owner>/<repo>/<tag>/<asset>. A tag folder holding a
-    file named PRERELEASE is a pre-release."""
+    file named PRERELEASE is a pre-release, and its STATUSES ({context: state}, JSON) are its commit's statuses."""
+
+    NOT_ASSETS = ('PRERELEASE', 'STATUSES')
 
     def __init__(self, root):
         self.root = root
@@ -233,7 +304,8 @@ class LocalSource:
         for tag in os.listdir(base):
             d = os.path.join(base, tag)
             rel.append({'tag': tag, 'full': not os.path.exists(os.path.join(d, 'PRERELEASE')),
-                        'assets': {n: self._asset(os.path.join(d, n)) for n in os.listdir(d) if n != 'PRERELEASE'}})
+                        'assets': {n: self._asset(os.path.join(d, n)) for n in os.listdir(d)
+                                   if n not in self.NOT_ASSETS}})
         return rel
 
     def fetch(self, asset, dest):
@@ -242,6 +314,16 @@ class LocalSource:
     def signed_asset(self, repo, tag, name):
         p = os.path.join(self.root, repo, tag, name)
         return self._asset(p) if os.path.isfile(p) else None
+
+    def statuses(self, repo, tag):
+        d = os.path.join(self.root, repo, tag)
+        if not os.path.isdir(d):
+            return None
+        try:
+            with open(os.path.join(d, 'STATUSES')) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
 
     def attach(self, repo, tag, path, title, site_url):
         d = os.path.join(self.root, repo, tag)
@@ -270,6 +352,20 @@ def download(source, asset, cache, label):
 
 class Check(Exception):
     """A release that can't be published, and why."""
+
+
+def check_gate(product, source, tag, label):
+    """The product's gate: every commit status it names is success on the commit of the release's tag, as GitHub
+    says now. A product with no gate passes. Check otherwise, naming each status that isn't."""
+    if not product['gate']:
+        return
+    states = source.statuses(product['repo'], tag)
+    if states is None:
+        raise Check(f'{label}: no tag {tag}, so its gate can\'t be read')
+    failed = [f'{c} is {str(states[c])[:20] if c in states else "missing"}' for c in product['gate']
+              if states.get(c) != 'success']
+    if failed:
+        raise Check(f'{label}: its gate has not passed ({", ".join(failed)})')
 
 
 # --- the packages --------------------------------------------------------------------------------------------------
@@ -405,12 +501,14 @@ def key_fingerprints(public_key):
 # --- the build -----------------------------------------------------------------------------------------------------
 
 def select_releases(cfg, product, source, cache, require):
-    """The product's newest `keep` releases that pass the checks: [(tag, deb path, rpm path, rpm info)]."""
-    full = [r for r in source.releases(product['repo']) if r['full'] and TAG.match(r['tag'])]
+    """The product's newest `keep` releases that pass the checks: [(tag, deb path, rpm path, rpm info, record)]."""
+    full = [r for r in source.releases(product['repo']) if r['full'] and in_tags(product, r['tag'])]
     full.sort(key=lambda r: tuple(int(x) for x in TAG.match(r['tag']).groups()), reverse=True)
     required_tag = require['tag'] if require and require['package'] == product['package'] else None
     if required_tag and required_tag in product['exclude']:
         die(f'{product["package"]} {required_tag} is excluded in products.toml')
+    if required_tag and not in_tags(product, required_tag):
+        die(f'{product["package"]} {required_tag} is not one of its releases (its tags in products.toml)')
     if required_tag and required_tag not in [r['tag'] for r in full]:
         die(f'{product["repo"]} has no full release {required_tag}')
     chosen = []
@@ -422,6 +520,7 @@ def select_releases(cfg, product, source, cache, require):
             note(f'{label}: excluded in products.toml')
             continue
         try:
+            check_gate(product, source, tag, label)
             for a in (product['deb_asset'], product['rpm_asset']):
                 if a not in r['assets']:
                     raise Check(f'{label} has no asset {a}')
@@ -431,13 +530,13 @@ def select_releases(cfg, product, source, cache, require):
             try:
                 inspect_deb(deb, product, version, f'{label} {product["deb_asset"]}')
                 info = inspect_rpm(rpm, product, version, f'{label} {product["rpm_asset"]}')
-                inspect_record(cfg, product, version, deb, rpm, label)
+                rec = inspect_record(cfg, product, version, deb, rpm, label)
             except (subprocess.CalledProcessError, tarfile.TarError, UnicodeDecodeError) as e:
                 # A release asset that dpkg-deb or rpm can't read, or whose header strings aren't UTF-8 (out() decodes
                 # them), is a bad release, not a reason to stop publishing every other product. (A failed download
                 # still stops the run: it would silently drop a release.)
                 raise Check(f'{label}: a package is not readable ({e})')
-            chosen.append((tag, deb, rpm, info))
+            chosen.append((tag, deb, rpm, info, rec))
             note(f'{label}: checked')
         except Check as e:
             if tag == required_tag:
@@ -451,11 +550,13 @@ def select_releases(cfg, product, source, cache, require):
 def inspect_record(cfg, product, version, deb, rpm, label):
     """The release's record (the unsigned .rpm's, whose header the signed copy keeps) held to sign-index's policy
     now, so that a release sign-index would refuse is skipped here rather than failing every product's publish."""
+    rec = {'package': product['package'], 'repo': product['repo'], 'version': version,
+           'rpm': rpm_record(rpm), 'deb': deb_record(deb)}
     try:
-        check_record(cfg, {'package': product['package'], 'repo': product['repo'], 'version': version,
-                           'rpm': rpm_record(rpm), 'deb': deb_record(deb)})
+        check_record(cfg, rec)
     except Check as e:
         raise Check(f'{label}: {e}')
+    return rec
 
 
 def existing_signed(cfg, product, tag, info, source, cache, rpmdb):
@@ -610,7 +711,10 @@ RPM_FLAGS = {'<': 'LT', '<=': 'LE', '=': 'EQ', '>=': 'GE', '>': 'GT'}
 
 def own_names(package, version):
     """The names a package may provide: its own, and its line's (fornax4j 0.4.6 is the fornax4j-0.4 line), which
-    another product depends on to take any release of that line."""
+    another product depends on to take any release of that line. A package named for its line (fornax4j-0.4) is that
+    line already, and provides only its own name."""
+    if LINE.match(package):
+        return {package}
     return {package, f'{package}-{".".join(version.split(".")[:2])}'}
 
 
@@ -625,8 +729,8 @@ def check_record(cfg, x):
     p = next((p for p in cfg['products'] if p['package'] == x['package'] and p['repo'] == x['repo']), None)
     if not p:
         raise Check(f'{label}: {x["package"]!r} from {x["repo"]!r} is not a product products.toml lists')
-    if not TAG.match('v' + x['version']) or 'v' + x['version'] in p['exclude']:
-        raise Check(f'{label}: not a publishable vX.Y.Z release')
+    if not in_tags(p, 'v' + x['version']) or 'v' + x['version'] in p['exclude']:
+        raise Check(f'{label}: not a publishable vX.Y.Z release (one of its tags in products.toml, not excluded)')
     check_rpm(cfg, p, x['version'], x['rpm'], label)
     check_deb(p, x['version'], x['deb'], label)
 
@@ -717,6 +821,79 @@ def check_records(cfg, records):
     return records
 
 
+# --- dependencies between this repository's packages ----------------------------------------------------------------
+#
+# A record that depends on one of this repository's packages (fornax4j-0.4 >= 0.4.6) must find it among the records
+# served with it, at a version that satisfies the requirement: not merely somewhere a client might look. Only two forms
+# are taken, the ones apt and dnf read the same way for vX.Y.Z releases: the bare name, and name >= X.Y.Z. (= and > on
+# a release-numbered package differ between them: rpm ignores the release a requirement leaves out, dpkg does not.)
+
+REQ_VERSION = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)')
+
+
+def ours(cfg, name):
+    """Whether a dependency on `name` is on this repository's packages: a product's own name, or the line
+    (<package>-X.Y) a product not named for a line provides."""
+    line = LINE.match(name)
+    return any(name == p['package'] or (line and line['base'] == p['package'] and not LINE.match(p['package']))
+               for p in cfg['products'])
+
+
+def rpm_alternatives(d):
+    """A Requires entry as its alternatives, each (name, op, version): a rich (a or b) has several."""
+    parts = d[1:-1].split(' or ') if RPM_RICH.fullmatch(d) else [d]
+    return [(m['name'].split('(')[0], m['op'], m['evr']) for m in map(RPM_DEP.fullmatch, parts) if m]
+
+
+def deb_alternatives(clause):
+    return [(m['name'], m['op'], m['ver']) for m in map(DEB_ALT.fullmatch, clause.split(' | ')) if m]
+
+
+def provided(records, kind):
+    """What the records provide for `kind` (rpm or deb): {name: [versions]}, a version None for an unversioned
+    .deb Provides, which apt takes for no versioned requirement."""
+    have = {}
+    for x in records:
+        if kind == 'rpm':
+            names = {x['rpm']['name']} | {RPM_DEP.fullmatch(d)['name'].split('(')[0] for d in x['rpm']['provides']}
+            for n in names:
+                have.setdefault(n, []).append(x['version'])
+        else:
+            have.setdefault(x['deb']['Package'], []).append(x['version'])
+            for c in x['deb']['Provides']:
+                m = DEB_ALT.fullmatch(c)
+                have.setdefault(m['name'], []).append(x['version'] if m['ver'] else None)
+    return have
+
+
+def unmet_dependencies(cfg, records):
+    """{(package, version): why} for each record whose dependency on this repository's packages no record among
+    `records` meets (every alternative that names one must be met), or that is in another form than name or
+    name >= X.Y.Z."""
+    have = {k: provided(records, k) for k in ('rpm', 'deb')}
+
+    def why(kind, d, alternatives):
+        for name, op, ver in alternatives:
+            if not ours(cfg, name):
+                continue
+            if op not in (None, '>=') or (op and not REQ_VERSION.fullmatch(ver)):
+                return f'it depends on {d!r}; on this repository\'s packages only "name" or "name >= X.Y.Z"'
+            want = op and tuple(int(v) for v in ver.split('.'))
+            if not any(v and (not want or tuple(int(n) for n in v.split('.')) >= want) or (v is None and not want)
+                       for v in have[kind].get(name, [])):
+                return f'it depends on {d!r}, which no release published with it provides'
+        return None
+
+    unmet = {}
+    for x in records:
+        found = ([why('rpm', d, rpm_alternatives(d)) for d in x['rpm']['requires']]
+                 + [why('deb', c, deb_alternatives(c)) for k in ('Pre-Depends', 'Depends') for c in x['deb'][k]])
+        reasons = [r for r in found if r]
+        if reasons:
+            unmet[(x['package'], x['version'])] = reasons[0]
+    return unmet
+
+
 def check_served(cfg, records, source):
     """What the key is about to vouch for, checked with GitHub by the keyed job itself: each record's release is a full
     release of its product, its .deb is that release's asset and its signed .rpm this repository's asset
@@ -731,6 +908,10 @@ def check_served(cfg, records, source):
         deb = rel and rel['assets'].get(p['deb_asset'])
         if not (rel and rel['full'] and asset_is(deb, d['SHA256'], d['Size'])):
             die(f'{p["repo"]} {tag}: not a full release whose {p["deb_asset"]} is the listed one')
+        try:
+            check_gate(p, source, tag, f'{p["repo"]} {tag}')
+        except Check as e:
+            die(f'{e}: not signing')
         rtag, name = f'{p["package"]}-{tag}', rpm_file(r)
         if not asset_is(source.signed_asset(repo, rtag, name), r['sha256'], r['size']):
             die(f'{repo} {rtag} {name} is not the listed signed rpm')
@@ -885,8 +1066,8 @@ def setup_files(cfg, setup, site_url, github, fpr):
     _headers and _redirects. Nothing signs them for the client: a .repo with gpgcheck=0, or a redirect elsewhere, would
     undo the signatures, so only sign-index writes them."""
     files = {'_redirects': '# apt: each package\'s Filename is pool/<repo>/<tag>/<asset>, a 302 to that release asset.\n'
-             + ''.join(f'/deb/pool/{p["repo"].split("/")[1]}/:tag/:file {github}/{cfg["owner"]}/'
-                       f'{p["repo"].split("/")[1]}/releases/download/:tag/:file 302\n' for p in cfg['products'])}
+             + ''.join(f'/deb/pool/{name}/:tag/:file {github}/{cfg["owner"]}/{name}/releases/download/:tag/:file 302\n'
+                       for name in dict.fromkeys(p['repo'].split('/')[1] for p in cfg['products']))}
     pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
     values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
     for template, name in (('repo.in', cfg['slug'] + '.repo'), ('sources.in', cfg['slug'] + '.sources'),
@@ -950,14 +1131,30 @@ def fill(template, values):
 def check_step(cfg, source, require, work, cache, public_key):
     rpmdb = tempfile.mkdtemp(dir=work, prefix='rpmdb-')
     run(['rpmkeys', '--dbpath', rpmdb, '--import', public_key])
-    releases = []
-    for p in cfg['products']:
-        for tag, deb, rpm, info in select_releases(cfg, p, source, cache, require):
-            releases.append({'package': p['package'], 'repo': p['repo'], 'tag': tag,
-                             'deb_sha256': sha256(deb), 'rpm_sha256': sha256(rpm),
-                             'rpm_file': info['file'], 'rpm_identity': info['identity'],
-                             'signed': existing_signed(cfg, p, tag, info, source, cache, rpmdb)})
-    return {'releases': releases}
+    chosen = [(p, *c) for p in cfg['products'] for c in select_releases(cfg, p, source, cache, require)]
+    chosen = served_together(cfg, chosen, require)
+    return {'releases': [{'package': p['package'], 'repo': p['repo'], 'tag': tag,
+                          'deb_sha256': sha256(deb), 'rpm_sha256': sha256(rpm),
+                          'rpm_file': info['file'], 'rpm_identity': info['identity'],
+                          'signed': existing_signed(cfg, p, tag, info, source, cache, rpmdb)}
+                         for p, tag, deb, rpm, info, _ in chosen]}
+
+
+def served_together(cfg, chosen, require):
+    """The chosen releases less those that depend on a release of this repository's that won't be served
+    (unmet_dependencies), dropped until none does: one dropped can leave another's dependency unmet. The release
+    --require names fails the run instead."""
+    while True:
+        unmet = unmet_dependencies(cfg, [c[5] for c in chosen])
+        if not unmet:
+            return chosen
+        for p, tag, *_ in chosen:
+            why = unmet.get((p['package'], tag[1:]))
+            if why and require and require['package'] == p['package'] and require['tag'] == tag:
+                die(f'{p["repo"]} {tag}: {why}')
+            if why:
+                warn(f'{p["repo"]} {tag}: {why}: not published')
+        chosen = [c for c in chosen if (c[0]['package'], c[1][1:]) not in unmet]
 
 
 def product_of(cfg, release):
@@ -977,7 +1174,7 @@ def planned(cfg, plan, source):
     for r in plan['releases']:
         p = product_of(cfg, r)
         tag = r.get('tag')
-        if not (isinstance(tag, str) and TAG.match(tag)) or tag in p['exclude'] or (p['package'], tag) in seen:
+        if not (isinstance(tag, str) and in_tags(p, tag)) or tag in p['exclude'] or (p['package'], tag) in seen:
             die(f'the plan\'s {p["package"]} {tag!r} is not a publishable tag')
         seen.add((p['package'], tag))
         if sum(1 for q in result if q[0] is p) >= cfg['keep']:
@@ -987,6 +1184,10 @@ def planned(cfg, plan, source):
         rel = by_repo[p['repo']].get(tag)
         if not rel or not rel['full']:
             die(f'{p["repo"]} {tag} is not a full release')
+        try:
+            check_gate(p, source, tag, f'{p["repo"]} {tag}')
+        except Check as e:
+            die(str(e))
         for kind, asset_name in (('deb', p['deb_asset']), ('rpm', p['rpm_asset'])):
             asset = rel['assets'].get(asset_name)
             want = r.get(f'{kind}_sha256')
@@ -1068,6 +1269,10 @@ def sign_index_step(cfg, records_path, source, out, github, site_url, setup, pub
         records = check_records(cfg, load_records(records_path))
     except Check as e:
         die(f'{e}: not signing')
+    unmet = unmet_dependencies(cfg, records)
+    if unmet:
+        (package, version), why = sorted(unmet.items())[0]
+        die(f'{package} {version}: {why}: not signing')
     check_served(cfg, records, source)
     for name, data in site_files(cfg, records, setup, site_url, github, fpr, public_key, int(time.time())).items():
         dest = os.path.join(out, name)
@@ -1089,7 +1294,7 @@ def sign_index_step(cfg, records_path, source, out, github, site_url, setup, pub
 def parse_require(value, cfg, config_path):
     if not value:
         return None
-    m = re.fullmatch(r'([a-z0-9-]+)=([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)@(v\d+\.\d+\.\d+)', value)
+    m = re.fullmatch(r'([a-z0-9.-]+)=([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)@(v\d+\.\d+\.\d+)', value)
     if not m or not TAG.match(m.group(3)):
         die(f'--require {value!r}: expected package=owner/repo@vX.Y.Z')
     require = {'package': m.group(1), 'repo': m.group(2), 'tag': m.group(3)}

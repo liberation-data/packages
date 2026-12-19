@@ -293,6 +293,8 @@ class SignIndexSite(unittest.TestCase):
     def setUp(self):
         self.site = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.site)
+        self.out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.out)
         with tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False) as f:
             f.write(LoadConfig.good)
         self.addCleanup(os.unlink, f.name)
@@ -316,7 +318,7 @@ class SignIndexSite(unittest.TestCase):
         for name, data in self.expected().items():
             self.write(name, data.decode())
         self.write('_worker.js', 'export default {}')
-        assert_dies(self, "holds ['_worker.js']", publish.sign_index_step, self.site, '0' * 40, self.expected())
+        assert_dies(self, "holds ['_worker.js']", publish.sign_index_step, self.site, self.out, '0' * 40, self.expected())
 
     def index_tree(self):
         for name, data in self.expected().items():
@@ -341,7 +343,7 @@ class SignIndexSite(unittest.TestCase):
                 os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
                 self.write(rel, 'x')
                 self.assertIn(rel, publish.unexpected_entries(self.site, self.expected()))
-                assert_dies(self, 'which the index step doesn\'t write', publish.sign_index_step, self.site, '0' * 40,
+                assert_dies(self, 'which the index step doesn\'t write', publish.sign_index_step, self.site, self.out, '0' * 40,
                             self.expected())
 
     def test_a_link_or_an_empty_folder_is_refused(self):
@@ -391,7 +393,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(downloads), 5)
         for s in downloads:
             with self.subTest(step=s.split('name: ', 1)[1].split('\n', 1)[0]):
-                self.assertRegex(s, r'\n          path: (site|\$\{\{ runner\.temp \}\}/[a-z]+)\n')
+                self.assertRegex(s, r'\n          path: (site|\$\{\{ runner\.temp \}\}/[a-z-]+)\n')
 
 
 if __name__ == '__main__':

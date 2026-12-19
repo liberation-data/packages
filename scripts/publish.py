@@ -30,7 +30,8 @@ usage: publish.py check      --config products.toml --work DIR --public-key keys
        publish.py sign-rpms  --config products.toml --work DIR --public-key KEY --key-fpr FPR --plan PLAN --signed SIGNED
        publish.py index      --config products.toml --work DIR --public-key KEY --key-fpr FPR --plan PLAN --signed SIGNED
                              --out SITE [--site-url URL (default: [site] url)]
-       publish.py sign-index --config products.toml --public-key KEY --key-fpr FPR --out SITE [--site-url URL]
+       publish.py sign-index --config products.toml --public-key KEY --key-fpr FPR --site SITE --out SIGNED
+                             [--site-url URL]
        publish.py [all]      the four in turn, for the tests: --config --work --public-key --key-fpr --out [--require]
                              [--site-url]
        Every step takes [--github https://github.com]; all but sign-index take [--source github | --source local:DIR].
@@ -747,10 +748,51 @@ def check_repomd(path):
         die(f'{path} holds elements that aren\'t repomd\'s: not signing')
 
 
-def sign_index_step(site, fpr, expected_files):
-    """expected_files: {name: bytes} the site must hold exactly, made from this checkout (expected_site_files). The
-    site holds nothing else but packages.json and the index files (INDEX_FILE): Cloudflare Pages serves or runs
-    whatever else is there."""
+def assemble(site, out, expected_files, hashes):
+    """The site to sign and deploy, built afresh in `out` from what sign-index has checked, never the index step's
+    folder as it is: the files made from this checkout, packages.json, repomd.xml and the metadata files it lists by
+    sha256, Release and the files it lists by sha256. Nothing else the index step wrote can reach the site."""
+    def put(rel, data):
+        dest = os.path.join(out, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, 'wb') as f:
+            f.write(data)
+
+    def read(rel):
+        with open(os.path.join(site, rel), 'rb') as f:
+            return f.read()
+
+    for name, data in expected_files.items():
+        put(name, data)
+    packages_json = read('packages.json')
+    try:
+        json.loads(packages_json)
+    except ValueError as e:
+        die(f'packages.json is not JSON: {e}')
+    put('packages.json', packages_json)
+    repomd = read('rpm/repodata/repomd.xml')
+    root = ET.fromstring(repomd)
+    ns = REPOMD_NS[0]
+    for data in root.findall(ns + 'data'):
+        loc, cks = data.find(ns + 'location'), data.find(ns + 'checksum')
+        href = loc.get('href') if loc is not None else None
+        if (cks is None or cks.get('type') != 'sha256'
+                or not (isinstance(href, str) and INDEX_FILE.fullmatch('rpm/' + href) and href != 'repodata/repomd.xml')):
+            die(f'repomd.xml lists {href!r}, which is not a metadata file this repository writes')
+        body = read('rpm/' + href)
+        if hashlib.sha256(body).hexdigest() != (cks.text or '').strip():
+            die(f'repomd.xml\'s sha256 for {href} is not the file\'s')
+        put('rpm/' + href, body)
+    put('rpm/repodata/repomd.xml', repomd)
+    put('deb/dists/stable/Release', read('deb/dists/stable/Release'))
+    for path in hashes:
+        put('deb/dists/stable/' + path, read('deb/dists/stable/' + path))
+
+
+def sign_index_step(site, out, fpr, expected_files):
+    """Checks the index step's site and signs a copy of it in `out` (assemble). expected_files: {name: bytes} the site
+    must hold exactly, made from this checkout (expected_site_files). The site may hold nothing else but packages.json
+    and the index files (INDEX_FILE): a site that does is refused outright rather than quietly trimmed."""
     repomd = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
     dist = os.path.join(site, 'deb', 'dists', 'stable')
     for f in ('InRelease', 'Release.gpg'):
@@ -783,6 +825,11 @@ def sign_index_step(site, fpr, expected_files):
         full = os.path.join(dist, path)
         if os.path.islink(full) or os.path.getsize(full) != size or sha256(full) != digest:
             die(f'Release\'s hash for {path} is not the file\'s')
+    empty_dir(out)
+    assemble(site, out, expected_files, hashes)
+    repomd = os.path.join(out, 'rpm', 'repodata', 'repomd.xml')
+    dist = os.path.join(out, 'deb', 'dists', 'stable')
+    release = os.path.join(dist, 'Release')
     gpg(fpr, '--armor', '--detach-sign', '--output', repomd + '.asc', repomd)
     gpg(fpr, '--clearsign', '--output', os.path.join(dist, 'InRelease'), release)
     gpg(fpr, '--armor', '--detach-sign', '--output', os.path.join(dist, 'Release.gpg'), release)
@@ -860,8 +907,11 @@ def main():
         ap.add_argument('--plan', required=True, help='the plan file (check writes it; the others read it)')
     if step in ('sign-rpms', 'index'):
         ap.add_argument('--signed', required=True, help='the signed list (sign-rpms writes it; index reads it)')
-    if step in ('index', 'sign-index', 'all'):
-        ap.add_argument('--out', required=True, help='the site folder (index writes it; sign-index signs it)')
+    if step in ('index', 'all'):
+        ap.add_argument('--out', required=True, help='the site folder the step writes')
+    if step == 'sign-index':
+        ap.add_argument('--site', required=True, help='the index step\'s site, checked and never changed')
+        ap.add_argument('--out', required=True, help='an empty folder: the signed site, built from what was checked')
     if step in ('index', 'sign-index', 'all'):
         ap.add_argument('--site-url', default='')
         ap.add_argument('--setup', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup'))
@@ -873,7 +923,8 @@ def main():
         site_url = a.site_url or cfg['url']
         if not URL.match(site_url) or not URL.match(a.github):
             die(f'{site_url} and {a.github}: must be https://host[:port], no path')
-        sign_index_step(a.out, fpr, expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.out))
+        sign_index_step(a.site, a.out, fpr,
+                        expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.site))
         return
     if not URL.match(a.github):
         die(f'{a.github}: must be https://host[:port], no path')
@@ -902,8 +953,10 @@ def main():
         plan = check_step(cfg, source, parse_require(a.require, cfg, a.config), work, cache, a.public_key)
         plan = json.loads(json.dumps(plan))
         signed = sign_rpms_step(cfg, plan, source, work, cache, a.public_key, fpr)
-        index_step(cfg, plan, signed, source, work, cache, a.out, a.github, site_url, a.setup, a.public_key, fpr)
-        sign_index_step(a.out, fpr, expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.out))
+        unsigned = tempfile.mkdtemp(dir=work, prefix='unsigned-site-')
+        index_step(cfg, plan, signed, source, work, cache, unsigned, a.github, site_url, a.setup, a.public_key, fpr)
+        sign_index_step(unsigned, a.out, fpr,
+                        expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, unsigned))
 
 
 def expected_site_files(cfg, setup, site_url, github, fpr, public_key, site):

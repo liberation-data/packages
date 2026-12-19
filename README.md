@@ -104,7 +104,10 @@ the plan only for that choice:
   else, at any depth, but `packages.json` and the index files by name (`rpm/repodata/repomd.xml` and its hashed
   `primary`, `filelists` and `other`; `deb/dists/stable/Release` and `Packages`), and `repomd.xml` only repomd's own
   elements: Cloudflare Pages serves every file it is given and runs a `_worker.js`, so anything else could be a page
-  under the site's name.
+  under the site's name. Having checked it, `sign-index` never signs or uploads the index step's folder: it builds a
+  fresh one from only what it checked (the files it made itself, `packages.json`, `repomd.xml` with the metadata files
+  it lists by sha256, `Release` with the files it lists by sha256) and signs and uploads that. A check it forgets
+  then leaves a file out of the site rather than letting it in.
 
 **What the split doesn't cover, on purpose.** The trust boundary is the key, not every parser:
 - The plan still chooses which releases pass. A check job taken over through a crafted package could name another

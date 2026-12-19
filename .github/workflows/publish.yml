@@ -204,7 +204,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: site-unsigned
-          path: site
+          path: ${{ runner.temp }}/site-unsigned
 
       - name: The signing key
         env:
@@ -217,7 +217,7 @@ jobs:
           set -euo pipefail
           slug=$(python3 -I -c 'import tomllib; print(tomllib.load(open("products.toml", "rb"))["site"]["slug"])')
           python3 -I scripts/publish.py sign-index --config products.toml --public-key "keys/$slug.asc" \
-            --out site --key-fpr "$SIGNING_FPR"
+            --site "$RUNNER_TEMP/site-unsigned" --out site --key-fpr "$SIGNING_FPR"
 
       - name: Forget the key
         if: always()

@@ -111,9 +111,9 @@ publish() {  # publish <site folder name> [--require ...]
       --signed "/work/$out.signed" \
     && b env GNUPGHOME=/work/gnupg-none python3 -I /src/scripts/publish.py index "${common[@]}" \
       --public-key /work/keys/liberation-data.asc --key-fpr "$fpr" --plan "/work/$out.plan" --signed "/work/$out.signed" \
-      --out "/work/$out" --site-url "$site_url" \
+      --out "/work/$out.unsigned" --site-url "$site_url" \
     && pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
-    --site-url "$site_url" --github "$github" --out "/work/$out" --key-fpr "$fpr"
+    --site-url "$site_url" --github "$github" --site "/work/$out.unsigned" --out "/work/$out" --key-fpr "$fpr"
 }
 mkdir -p "$work/build" "$work/gnupg-none" && chmod 700 "$work/gnupg-none"
 step "Publish (expect only v1.0.0)"
@@ -173,11 +173,11 @@ cp -r "$work/site-1" "$work/site-unsigned" && rm -f "$work/site-unsigned/rpm/rep
   "$work/site-unsigned/deb/dists/stable/InRelease" "$work/site-unsigned/deb/dists/stable/Release.gpg"
 printf 'Package: evil\n' >> "$work/site-unsigned/deb/dists/stable/main/binary-amd64/Packages"
 pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
-    --site-url "$site_url" --github "$github" --out /work/site-unsigned --key-fpr "$fpr" > "$work/s-idx.log" 2>&1 && rc=0 || rc=$?
+    --site-url "$site_url" --github "$github" --site /work/site-unsigned --out /work/s-idx-signed --key-fpr "$fpr" > "$work/s-idx.log" 2>&1 && rc=0 || rc=$?
 check "sign-index refuses a site whose Packages isn't what Release lists" '[ "$rc" != 0 ] && grep -q "is not the file" "$work/s-idx.log"'
-check "sign-index signed nothing then" '[ ! -e "$work/site-unsigned/deb/dists/stable/InRelease" ] && [ ! -e "$work/site-unsigned/rpm/repodata/repomd.xml.asc" ]'
+check "sign-index signed nothing then" '[ ! -e "$work/s-idx-signed/deb/dists/stable/InRelease" ] && [ ! -e "$work/s-idx-signed/rpm/repodata/repomd.xml.asc" ]'
 pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
-    --site-url "$site_url" --github "$github" --out /work/site-1 --key-fpr "$fpr" > "$work/s-twice.log" 2>&1 && rc=0 || rc=$?
+    --site-url "$site_url" --github "$github" --site /work/site-1 --out /work/s-twice-signed --key-fpr "$fpr" > "$work/s-twice.log" 2>&1 && rc=0 || rc=$?
 check "sign-index refuses a site already signed" '[ "$rc" != 0 ] && grep -q "signed already" "$work/s-twice.log"'
 unsigned_copy() {  # unsigned_copy <name>: site-1 without its signatures, as the index step hands it on
   cp -r "$work/site-1" "$work/$1" && rm -f "$work/$1/rpm/repodata/repomd.xml.asc" \
@@ -185,7 +185,7 @@ unsigned_copy() {  # unsigned_copy <name>: site-1 without its signatures, as the
 }
 sign_spoiled() {  # sign_spoiled <name>: sign-index on that copy, its output in $work/<name>.log
   pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
-    --site-url "$site_url" --github "$github" --out "/work/$1" --key-fpr "$fpr" > "$work/$1.log" 2>&1
+    --site-url "$site_url" --github "$github" --site "/work/$1" --out "/work/$1-signed" --key-fpr "$fpr" > "$work/$1.log" 2>&1
 }
 unsigned_copy s-repo && sed -i 's/^gpgcheck=1$/gpgcheck=0/' "$work/s-repo/liberation-data.repo"
 sign_spoiled s-repo && rc=0 || rc=$?
@@ -210,7 +210,12 @@ sign_spoiled s-front && rc=0 || rc=$?
 check "sign-index refuses a front page that isn't the template's" '[ "$rc" != 0 ] && grep -q "index.html is not what" "$work/s-front.log"'
 unsigned_copy s-good
 sign_spoiled s-good && rc=0 || rc=$?
-check "sign-index signs the index step's own site" '[ "$rc" = 0 ] && [ -s "$work/s-good/deb/dists/stable/InRelease" ]'
+check "sign-index signs the index step's own site" '[ "$rc" = 0 ] && [ -s "$work/s-good-signed/deb/dists/stable/InRelease" ]'
+unsigned_copy s-trim && cp "$(ls "$work"/s-trim/rpm/repodata/*-primary.xml.gz | head -1)" \
+  "$work/s-trim/rpm/repodata/$(printf '%064d' 7)-other.xml.gz"
+sign_spoiled s-trim && rc=0 || rc=$?
+check "the signed site holds only what repomd.xml lists, not every file the index step left" '[ "$rc" = 0 ] && [ ! -e "$work/s-trim-signed/rpm/repodata/$(printf "%064d" 7)-other.xml.gz" ] && [ -s "$work/s-trim-signed/rpm/repodata/repomd.xml.asc" ]'
+check "sign-index never writes into the index step's folder" '[ ! -e "$work/s-good/deb/dists/stable/InRelease" ]'
 
 publish site-x --require ld-selftest=liberation-data/selftest@v0.9.0 > "$work/publish-x.log" 2>&1 && rc=0 || rc=$?
 check "a dispatched release without the marker fails the run" '[ "$rc" != 0 ] && grep -q "installed-by-package marker" "$work/publish-x.log"'

@@ -285,6 +285,43 @@ class LoadConfig(unittest.TestCase):
                 assert_dies(self, why, self.load, text)
 
 
+class SignIndexSite(unittest.TestCase):
+    """sign-index refuses, before any signing, a site whose top level isn't the index step's: a Pages _worker.js would
+    serve whatever it likes, and the front page is what people copy their setup from."""
+
+    def setUp(self):
+        self.site = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.site)
+        with tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False) as f:
+            f.write(LoadConfig.good)
+        self.addCleanup(os.unlink, f.name)
+        self.cfg = publish.load_config(f.name)
+        self.key = os.path.join(self.site, '..', os.path.basename(self.site) + '.asc')
+        with open(self.key, 'wb') as f:
+            f.write(b'key')
+        self.addCleanup(os.unlink, self.key)
+        self.setup = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup')
+        self.write('packages.json', json.dumps({'packages': [{'package': 'app', 'version': '1.0.0'}]}))
+
+    def write(self, name, text):
+        with open(os.path.join(self.site, name), 'w') as f:
+            f.write(text)
+
+    def expected(self):
+        return publish.expected_site_files(self.cfg, self.setup, self.cfg['url'], 'https://github.com', '0' * 40,
+                                           self.key, self.site)
+
+    def test_a_file_the_index_step_doesnt_write(self):
+        for name, data in self.expected().items():
+            self.write(name, data.decode())
+        self.write('_worker.js', 'export default {}')
+        assert_dies(self, "holds ['_worker.js']", publish.sign_index_step, self.site, '0' * 40, self.expected())
+
+    def test_a_listing_that_isnt_strings(self):
+        self.write('packages.json', json.dumps({'packages': [{'package': ['app'], 'version': '1.0.0'}]}))
+        assert_dies(self, "is not an index step's listing", self.expected)
+
+
 class Workflow(unittest.TestCase):
     """publish.yml: an artifact a job downloads lands in a folder of its own, never over the checkout, so an artifact
     from a job that reads packages can't replace the scripts a keyed job runs."""

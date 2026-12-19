@@ -450,7 +450,8 @@ WEAK = ['-o', 'APT::FTPArchive::MD5=false', '-o', 'APT::FTPArchive::SHA1=false',
 #             apt stanza, which apt-ftparchive must give again from the .deb files), downloads the signed .rpm files
 #             and writes the unsigned site.
 # sign-index  the key. Signs repomd.xml and Release, after checking Release's hashes are the site's files and that
-#             the setup files, _redirects and the key are what this checkout's templates give.
+#             the setup files, _redirects, the front page and the key are what this checkout's templates give, and
+#             that the top level holds nothing else.
 
 def check_step(cfg, source, require, work, cache, public_key):
     rpmdb = tempfile.mkdtemp(dir=work, prefix='rpmdb-')
@@ -624,6 +625,21 @@ def setup_files(cfg, setup, site_url, github, fpr):
     return files
 
 
+def front_page(cfg, setup, site_url, fpr, listing):
+    """index.html, the install instructions people copy. sign-index makes it again from packages.json's listing."""
+    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
+    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
+    rows = ''.join(f'<tr><td><code>{html.escape(x["package"])}</code></td><td>{html.escape(x["version"])}</td></tr>\n'
+                   for x in listing) or '<tr><td colspan="2">None yet.</td></tr>\n'
+    with open(os.path.join(setup, 'index.html.in')) as f:
+        names = [p['package'] for p in cfg['products']]
+        others = (f'<p>For the others, install {", ".join(f"<code>{html.escape(n)}</code>" for n in names[1:])} '
+                  'instead, or as well.</p>') if len(names) > 1 else ''
+        return fill(f.read(), {**values, 'NAME': html.escape(cfg['name']), 'SITE_URL_HTML': html.escape(site_url),
+                               'PACKAGES': rows, 'EXAMPLE': html.escape(names[0] if names else 'PACKAGE'),
+                               'OTHERS': others, 'KEEP': str(cfg['keep'])})
+
+
 def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, setup, public_key, fpr):
     by_key = {}
     for s in signed:
@@ -666,19 +682,8 @@ def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, s
     for name, text in setup_files(cfg, setup, site_url, github, fpr).items():
         with open(os.path.join(site, name), 'w') as f:
             f.write(text)
-    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
-    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
-    rows = ''.join(f'<tr><td><code>{html.escape(x["package"])}</code></td><td>{html.escape(x["version"])}</td></tr>\n'
-                   for x in listing) or '<tr><td colspan="2">None yet.</td></tr>\n'
-    with open(os.path.join(setup, 'index.html.in')) as f:
-        names = [p['package'] for p in cfg['products']]
-        others = (f'<p>For the others, install {", ".join(f"<code>{html.escape(n)}</code>" for n in names[1:])} '
-                  'instead, or as well.</p>') if len(names) > 1 else ''
-        page = fill(f.read(), {**values, 'NAME': html.escape(cfg['name']), 'SITE_URL_HTML': html.escape(site_url),
-                               'PACKAGES': rows, 'EXAMPLE': html.escape(names[0] if names else 'PACKAGE'),
-                               'OTHERS': others, 'KEEP': str(cfg['keep'])})
     with open(os.path.join(site, 'index.html'), 'w') as f:
-        f.write(page)
+        f.write(front_page(cfg, setup, site_url, fpr, listing))
     shutil.copyfile(public_key, os.path.join(site, cfg['slug'] + '.asc'))
     with open(os.path.join(site, 'packages.json'), 'w') as f:
         json.dump({'fingerprint': fpr, 'packages': listing}, f, indent=1)
@@ -701,7 +706,11 @@ def release_hashes(release_text):
 
 
 def sign_index_step(site, fpr, expected_files):
-    """expected_files: {name: bytes} the site must hold exactly, made from this checkout (setup_files, the key)."""
+    """expected_files: {name: bytes} the site must hold exactly, made from this checkout (expected_site_files). The
+    top level holds nothing else but packages.json, rpm and deb: Cloudflare Pages would run a _worker.js there."""
+    extra = sorted(set(os.listdir(site)) - set(expected_files) - {'packages.json', 'rpm', 'deb'})
+    if extra:
+        die(f'the site holds {extra}, which the index step doesn\'t write: not signing')
     for name, want in expected_files.items():
         path = os.path.join(site, name)
         if not os.path.isfile(path) or os.path.islink(path):
@@ -820,7 +829,7 @@ def main():
         site_url = a.site_url or cfg['url']
         if not URL.match(site_url) or not URL.match(a.github):
             die(f'{site_url} and {a.github}: must be https://host[:port], no path')
-        sign_index_step(a.out, fpr, expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key))
+        sign_index_step(a.out, fpr, expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.out))
         return
     if not URL.match(a.github):
         die(f'{a.github}: must be https://host[:port], no path')
@@ -850,13 +859,23 @@ def main():
         plan = json.loads(json.dumps(plan))
         signed = sign_rpms_step(cfg, plan, source, work, cache, a.public_key, fpr)
         index_step(cfg, plan, signed, source, work, cache, a.out, a.github, site_url, a.setup, a.public_key, fpr)
-        sign_index_step(a.out, fpr, expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key))
+        sign_index_step(a.out, fpr, expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.out))
 
 
-def expected_site_files(cfg, setup, site_url, github, fpr, public_key):
+def expected_site_files(cfg, setup, site_url, github, fpr, public_key, site):
+    """The top-level files the site must hold byte for byte: the setup files, the key, and the front page made again
+    from the site's packages.json (whose package and version it shows only escaped)."""
     files = {n: t.encode() for n, t in setup_files(cfg, setup, site_url, github, fpr).items()}
     with open(public_key, 'rb') as f:
         files[cfg['slug'] + '.asc'] = f.read()
+    try:
+        listing = read_json(os.path.join(site, 'packages.json'))['packages']
+        listing = [{'package': x['package'], 'version': x['version']} for x in listing]
+        if not all(isinstance(v, str) for x in listing for v in x.values()):
+            raise TypeError('not a string')
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        die(f'{site}/packages.json is not an index step\'s listing: {e}')
+    files['index.html'] = front_page(cfg, setup, site_url, fpr, listing).encode()
     return files
 
 

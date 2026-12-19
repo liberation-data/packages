@@ -196,6 +196,12 @@ check "sign-index refuses a _redirects with a rule of its own" '[ "$rc" != 0 ] &
 unsigned_copy s-key && printf 'x' >> "$work/s-key/liberation-data.asc"
 sign_spoiled s-key && rc=0 || rc=$?
 check "sign-index refuses a served key that isn't the key" '[ "$rc" != 0 ] && grep -q "liberation-data.asc is not what" "$work/s-key.log"'
+unsigned_copy s-worker && printf 'export default {}\n' > "$work/s-worker/_worker.js"
+sign_spoiled s-worker && rc=0 || rc=$?
+check "sign-index refuses a site with a file the index step doesn't write (a Pages _worker.js)" '[ "$rc" != 0 ] && grep -q "_worker.js" "$work/s-worker.log" && [ ! -e "$work/s-worker/deb/dists/stable/InRelease" ]'
+unsigned_copy s-front && sed -i 's|/liberation-data.repo |/elsewhere.repo |' "$work/s-front/index.html"
+sign_spoiled s-front && rc=0 || rc=$?
+check "sign-index refuses a front page that isn't the template's" '[ "$rc" != 0 ] && grep -q "index.html is not what" "$work/s-front.log"'
 unsigned_copy s-good
 sign_spoiled s-good && rc=0 || rc=$?
 check "sign-index signs the index step's own site" '[ "$rc" = 0 ] && [ -s "$work/s-good/deb/dists/stable/InRelease" ]'

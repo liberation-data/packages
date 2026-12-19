@@ -98,9 +98,10 @@ the plan only for that choice:
   within `keep`, assets' digests, every apt stanza, which `apt-ftparchive` must give again from the `.deb` files), then
   runs `createrepo_c`;
 - `sign-index` signs `repomd.xml` and `Release` only after checking that `Release`'s hashes are the site's files, and
-  that `<slug>.repo`, `<slug>.sources`, `_headers`, `_redirects` and the served key are exactly what this checkout's
-  templates and key give. Nothing signs those for the client, so a `.repo` with `gpgcheck=0` or a redirect of its own
-  would otherwise undo the signatures.
+  that `<slug>.repo`, `<slug>.sources`, `_headers`, `_redirects`, the front page (made again from `packages.json`) and
+  the served key are exactly what this checkout's templates and key give, with nothing else at the site's top level.
+  Nothing signs those for the client, so a `.repo` with `gpgcheck=0`, a redirect of its own, or a `_worker.js` (which
+  Cloudflare Pages would run) would otherwise undo the signatures.
 
 **What the split doesn't cover, on purpose.** The trust boundary is the key, not every parser:
 - The plan still chooses which releases pass. A check job taken over through a crafted package could name another

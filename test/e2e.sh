@@ -112,7 +112,8 @@ publish() {  # publish <site folder name> [--require ...]
     && b env GNUPGHOME=/work/gnupg-none python3 -I /src/scripts/publish.py index "${common[@]}" \
       --public-key /work/keys/liberation-data.asc --key-fpr "$fpr" --plan "/work/$out.plan" --signed "/work/$out.signed" \
       --out "/work/$out" --site-url "$site_url" \
-    && pub sign-index --out "/work/$out" --key-fpr "$fpr"
+    && pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
+    --site-url "$site_url" --github "$github" --out "/work/$out" --key-fpr "$fpr"
 }
 mkdir -p "$work/build" "$work/gnupg-none" && chmod 700 "$work/gnupg-none"
 step "Publish (expect only v1.0.0)"
@@ -171,11 +172,33 @@ check "sign-rpms refuses a plan whose rpm file name isn't the package's" '[ "$rc
 cp -r "$work/site-1" "$work/site-unsigned" && rm -f "$work/site-unsigned/rpm/repodata/repomd.xml.asc" \
   "$work/site-unsigned/deb/dists/stable/InRelease" "$work/site-unsigned/deb/dists/stable/Release.gpg"
 printf 'Package: evil\n' >> "$work/site-unsigned/deb/dists/stable/main/binary-amd64/Packages"
-pub sign-index --out /work/site-unsigned --key-fpr "$fpr" > "$work/s-idx.log" 2>&1 && rc=0 || rc=$?
+pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
+    --site-url "$site_url" --github "$github" --out /work/site-unsigned --key-fpr "$fpr" > "$work/s-idx.log" 2>&1 && rc=0 || rc=$?
 check "sign-index refuses a site whose Packages isn't what Release lists" '[ "$rc" != 0 ] && grep -q "is not the file" "$work/s-idx.log"'
 check "sign-index signed nothing then" '[ ! -e "$work/site-unsigned/deb/dists/stable/InRelease" ] && [ ! -e "$work/site-unsigned/rpm/repodata/repomd.xml.asc" ]'
-pub sign-index --out /work/site-1 --key-fpr "$fpr" > "$work/s-twice.log" 2>&1 && rc=0 || rc=$?
+pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
+    --site-url "$site_url" --github "$github" --out /work/site-1 --key-fpr "$fpr" > "$work/s-twice.log" 2>&1 && rc=0 || rc=$?
 check "sign-index refuses a site already signed" '[ "$rc" != 0 ] && grep -q "signed already" "$work/s-twice.log"'
+unsigned_copy() {  # unsigned_copy <name>: site-1 without its signatures, as the index step hands it on
+  cp -r "$work/site-1" "$work/$1" && rm -f "$work/$1/rpm/repodata/repomd.xml.asc" \
+    "$work/$1/deb/dists/stable/InRelease" "$work/$1/deb/dists/stable/Release.gpg"
+}
+sign_spoiled() {  # sign_spoiled <name>: sign-index on that copy, its output in $work/<name>.log
+  pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
+    --site-url "$site_url" --github "$github" --out "/work/$1" --key-fpr "$fpr" > "$work/$1.log" 2>&1
+}
+unsigned_copy s-repo && sed -i 's/^gpgcheck=1$/gpgcheck=0/' "$work/s-repo/liberation-data.repo"
+sign_spoiled s-repo && rc=0 || rc=$?
+check "sign-index refuses a .repo that turns off gpgcheck" '[ "$rc" != 0 ] && grep -q "liberation-data.repo is not what" "$work/s-repo.log" && [ ! -e "$work/s-repo/deb/dists/stable/InRelease" ]'
+unsigned_copy s-redir && printf '/deb/pool/* https://elsewhere.test/:splat 302\n' >> "$work/s-redir/_redirects"
+sign_spoiled s-redir && rc=0 || rc=$?
+check "sign-index refuses a _redirects with a rule of its own" '[ "$rc" != 0 ] && grep -q "_redirects is not what" "$work/s-redir.log"'
+unsigned_copy s-key && printf 'x' >> "$work/s-key/liberation-data.asc"
+sign_spoiled s-key && rc=0 || rc=$?
+check "sign-index refuses a served key that isn't the key" '[ "$rc" != 0 ] && grep -q "liberation-data.asc is not what" "$work/s-key.log"'
+unsigned_copy s-good
+sign_spoiled s-good && rc=0 || rc=$?
+check "sign-index signs the index step's own site" '[ "$rc" = 0 ] && [ -s "$work/s-good/deb/dists/stable/InRelease" ]'
 
 publish site-x --require ld-selftest=liberation-data/selftest@v0.9.0 > "$work/publish-x.log" 2>&1 && rc=0 || rc=$?
 check "a dispatched release without the marker fails the run" '[ "$rc" != 0 ] && grep -q "installed-by-package marker" "$work/publish-x.log"'

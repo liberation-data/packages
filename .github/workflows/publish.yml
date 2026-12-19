@@ -12,7 +12,7 @@
 #   check       no secret    downloads every candidate release and checks it with dpkg-deb, rpm, cpio, apt-ftparchive
 #   sign-rpms   the key      signs each planned .rpm not yet signed (rpmsign), once GitHub confirms its bytes
 #   index       no secret    checks the plan against GitHub again (apt-ftparchive) and builds the unsigned site (createrepo_c)
-#   sign-index  the key      signs repomd.xml and Release, once Release's hashes are the site's files
+#   sign-index  the key      signs repomd.xml and Release, once Release's hashes and the setup files check out
 #   deploy      Cloudflare   deploys a preview, checks it, deploys it live, checks that, and rolls back if that fails
 # No job restores a cache. The keyed and deploy jobs run in the `publish` environment, which only `main` may use. One
 # run at a time: a run that a newer one replaces while waiting loses nothing, since every run rebuilds every product.
@@ -212,7 +212,11 @@ jobs:
         run: scripts/import-key.sh
 
       - name: Sign
-        run: python3 -I scripts/publish.py sign-index --out site --key-fpr "$SIGNING_FPR"
+        run: |
+          set -euo pipefail
+          slug=$(python3 -I -c 'import tomllib; print(tomllib.load(open("products.toml", "rb"))["site"]["slug"])')
+          python3 -I scripts/publish.py sign-index --config products.toml --public-key "keys/$slug.asc" \
+            --out site --key-fpr "$SIGNING_FPR"
 
       - name: Forget the key
         if: always()

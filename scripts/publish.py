@@ -30,10 +30,10 @@ usage: publish.py check      --config products.toml --work DIR --public-key keys
        publish.py sign-rpms  --config products.toml --work DIR --public-key KEY --key-fpr FPR --plan PLAN --signed SIGNED
        publish.py index      --config products.toml --work DIR --public-key KEY --key-fpr FPR --plan PLAN --signed SIGNED
                              --out SITE [--site-url URL (default: [site] url)]
-       publish.py sign-index --out SITE --key-fpr FPR
+       publish.py sign-index --config products.toml --public-key KEY --key-fpr FPR --out SITE [--site-url URL]
        publish.py [all]      the four in turn, for the tests: --config --work --public-key --key-fpr --out [--require]
                              [--site-url]
-       Every step but sign-index also takes [--source github | --source local:DIR] [--github https://github.com].
+       Every step takes [--github https://github.com]; all but sign-index take [--source github | --source local:DIR].
 The keyed steps (sign-rpms, sign-index; all) need GNUPGHOME to hold the secret key FPR. Tools: gh (github source),
 curl; check: dpkg-deb, rpm, rpm2cpio, cpio, rpmkeys, apt-ftparchive; sign-rpms: rpm, rpmsign, rpmkeys; index:
 createrepo_c, apt-ftparchive; sign-index: gpg.
@@ -449,7 +449,8 @@ WEAK = ['-o', 'APT::FTPArchive::MD5=false', '-o', 'APT::FTPArchive::SHA1=false',
 # index       no key. Checks the plan against GitHub again (full releases of listed products, assets' digests, each
 #             apt stanza, which apt-ftparchive must give again from the .deb files), downloads the signed .rpm files
 #             and writes the unsigned site.
-# sign-index  the key. Signs repomd.xml and Release, after checking Release's hashes are the site's files.
+# sign-index  the key. Signs repomd.xml and Release, after checking Release's hashes are the site's files and that
+#             the setup files, _redirects and the key are what this checkout's templates give.
 
 def check_step(cfg, source, require, work, cache, public_key):
     rpmdb = tempfile.mkdtemp(dir=work, prefix='rpmdb-')
@@ -607,6 +608,22 @@ def build_apt(cfg, packages, site):
         f.write(release)
 
 
+def setup_files(cfg, setup, site_url, github, fpr):
+    """The files that tell clients where and how to fetch, from this checkout's templates: <slug>.repo, <slug>.sources,
+    _headers and _redirects. sign-index makes them again and signs nothing unless the site's are these, as nothing
+    signs them for the client: a .repo with gpgcheck=0, or a redirect elsewhere, would undo the signatures."""
+    files = {'_redirects': '# apt: each package\'s Filename is pool/<repo>/<tag>/<asset>, a 302 to that release asset.\n'
+             + ''.join(f'/deb/pool/{p["repo"].split("/")[1]}/:tag/:file {github}/{cfg["owner"]}/'
+                       f'{p["repo"].split("/")[1]}/releases/download/:tag/:file 302\n' for p in cfg['products'])}
+    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
+    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
+    for template, name in (('repo.in', cfg['slug'] + '.repo'), ('sources.in', cfg['slug'] + '.sources'),
+                           ('_headers.in', '_headers')):
+        with open(os.path.join(setup, template)) as f:
+            files[name] = fill(f.read(), values)
+    return files
+
+
 def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, setup, public_key, fpr):
     by_key = {}
     for s in signed:
@@ -646,19 +663,11 @@ def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, s
 
     build_dnf(cfg, rpms, site, work, github)
     build_apt(cfg, plan['packages'], site)
-    with open(os.path.join(site, '_redirects'), 'w') as f:
-        f.write('# apt: each package\'s Filename is pool/<repo>/<tag>/<asset>, a 302 to that release asset.\n')
-        for p in cfg['products']:
-            rn = p['repo'].split('/')[1]
-            f.write(f'/deb/pool/{rn}/:tag/:file {github}/{cfg["owner"]}/{rn}/releases/download/:tag/:file 302\n')
-    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
-    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
-    for template, name in (('repo.in', cfg['slug'] + '.repo'), ('sources.in', cfg['slug'] + '.sources'),
-                           ('_headers.in', '_headers')):
-        with open(os.path.join(setup, template)) as f:
-            text = fill(f.read(), values)
+    for name, text in setup_files(cfg, setup, site_url, github, fpr).items():
         with open(os.path.join(site, name), 'w') as f:
             f.write(text)
+    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
+    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
     rows = ''.join(f'<tr><td><code>{html.escape(x["package"])}</code></td><td>{html.escape(x["version"])}</td></tr>\n'
                    for x in listing) or '<tr><td colspan="2">None yet.</td></tr>\n'
     with open(os.path.join(setup, 'index.html.in')) as f:
@@ -691,7 +700,15 @@ def release_hashes(release_text):
     return hashes
 
 
-def sign_index_step(site, fpr):
+def sign_index_step(site, fpr, expected_files):
+    """expected_files: {name: bytes} the site must hold exactly, made from this checkout (setup_files, the key)."""
+    for name, want in expected_files.items():
+        path = os.path.join(site, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            die(f'{name} is missing from the site')
+        with open(path, 'rb') as f:
+            if f.read() != want:
+                die(f'{name} is not what this repository\'s templates give: not signing')
     repomd = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
     dist = os.path.join(site, 'deb', 'dists', 'stable')
     release = os.path.join(dist, 'Release')
@@ -777,14 +794,13 @@ def main():
     argv = sys.argv[1:]
     step = argv.pop(0) if argv and argv[0] in steps else 'all'
     ap = argparse.ArgumentParser(prog=f'publish.py {step}')
-    ap.add_argument('--config', required=step != 'sign-index')
+    ap.add_argument('--config', required=True)
     ap.add_argument('--work', required=step != 'sign-index')
     ap.add_argument('--source', default='github')
     ap.add_argument('--github', default='https://github.com')
     if step in ('check', 'all'):
         ap.add_argument('--require', default='')
-    if step in ('check', 'sign-rpms', 'index', 'all'):
-        ap.add_argument('--public-key', required=True)
+    ap.add_argument('--public-key', required=True)
     if step in ('sign-rpms', 'index', 'sign-index', 'all'):
         ap.add_argument('--key-fpr', required=True)
     if step in ('check', 'sign-rpms', 'index'):
@@ -793,15 +809,19 @@ def main():
         ap.add_argument('--signed', required=True, help='the signed list (sign-rpms writes it; index reads it)')
     if step in ('index', 'sign-index', 'all'):
         ap.add_argument('--out', required=True, help='the site folder (index writes it; sign-index signs it)')
-    if step in ('index', 'all'):
+    if step in ('index', 'sign-index', 'all'):
         ap.add_argument('--site-url', default='')
         ap.add_argument('--setup', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup'))
     a = ap.parse_args(argv)
 
-    if step == 'sign-index':
-        sign_index_step(a.out, checked_key_secret_only(a.key_fpr))
-        return
     cfg = load_config(a.config)
+    if step == 'sign-index':
+        fpr = checked_key(a.public_key, a.key_fpr, True)
+        site_url = a.site_url or cfg['url']
+        if not URL.match(site_url) or not URL.match(a.github):
+            die(f'{site_url} and {a.github}: must be https://host[:port], no path')
+        sign_index_step(a.out, fpr, expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key))
+        return
     if not URL.match(a.github):
         die(f'{a.github}: must be https://host[:port], no path')
     if a.source != 'github' and not a.source.startswith('local:'):
@@ -830,17 +850,14 @@ def main():
         plan = json.loads(json.dumps(plan))
         signed = sign_rpms_step(cfg, plan, source, work, cache, a.public_key, fpr)
         index_step(cfg, plan, signed, source, work, cache, a.out, a.github, site_url, a.setup, a.public_key, fpr)
-        sign_index_step(a.out, fpr)
+        sign_index_step(a.out, fpr, expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key))
 
 
-def checked_key_secret_only(fpr):
-    fpr = fpr.upper()
-    if not FPR.match(fpr):
-        die('--key-fpr must be a 40-hex-digit fingerprint')
-    if fpr not in subprocess.run(['gpg', '--batch', '--with-colons', '--list-secret-keys', fpr],
-                                 capture_output=True, text=True).stdout:
-        die(f'GNUPGHOME has no secret key {fpr}')
-    return fpr
+def expected_site_files(cfg, setup, site_url, github, fpr, public_key):
+    files = {n: t.encode() for n, t in setup_files(cfg, setup, site_url, github, fpr).items()}
+    with open(public_key, 'rb') as f:
+        files[cfg['slug'] + '.asc'] = f.read()
+    return files
 
 
 if __name__ == '__main__':

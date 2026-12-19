@@ -1,5 +1,5 @@
-# The end-to-end test (test/e2e.sh: Fedora and Ubuntu clients against stand-ins for the site, github.com and its asset
-# host), publish.py's unit tests and the signing-key script's test (stub gh), on every pull request and on main.
+# The end-to-end test (test/e2e.sh: Fedora, EL9 and Ubuntu clients against stand-ins for the site, github.com and its
+# asset host), publish.py's unit tests and the signing-key script's test (stub gh), on every pull request and on main.
 name: Test
 
 on:

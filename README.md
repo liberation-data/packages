@@ -68,8 +68,8 @@ packages.liberation-data.com (Cloudflare Pages: static files plus _redirects)
 repository's own URL, so the site answers each pool path with a 302 to the release asset. `_redirects` has one rule per
 product, so nothing else is redirected. apt checks every `.deb` against the hashes in the signed `InRelease`.
 
-**dnf.** Each package's location in `primary.xml` is absolute, through `xml:base`
-(`createrepo_c --baseurl https://github.com/liberation-data/`). It is the copy of the product's `.rpm` signed with
+**dnf.** Each package's location in `primary.xml` is absolute, through `xml:base` (`https://github.com/liberation-data/`,
+then `packages/releases/download/<package>-v<version>/<file>`). It is the copy of the product's `.rpm` signed with
 this repository's key and attached to a release of this repository named `<package>-v<version>`. Signing changes an
 rpm's bytes, which is why there is a copy. So this repository must be **public**: dnf downloads those copies without
 signing in, and so does the publish workflow. dnf checks the signed `repomd.xml`, the checksums it lists, and the rpm's
@@ -83,56 +83,87 @@ product in [`products.toml`](products.toml):
    An `.rpm` may not obsolete any other package: dnf would install it in place of that package on every machine with
    this repository, including machines that never installed this product.
 4. Sign each new `.rpm` once (a signed copy already attached is checked and reused, never signed again).
-5. Rebuild the indexes, then sign them.
+5. Read each package's record (name, version, size, digest, dependencies), check every record, then write the indexes
+   from the checked records and sign them.
 6. Deploy a preview to Cloudflare Pages and check it from outside (`scripts/verify-site.py`).
 7. Deploy it live, one atomic switch, so `InRelease` and `Packages` never disagree, and check that too. If the live
    site doesn't check out, the run rolls back to the deployment that was live before it, and fails.
 
-**The key never meets a package tool.** Steps 1–3 run in a job with no secrets (`publish.py check`), which writes a
-plan: which releases passed, their digests, and apt's `Packages` text. Each job downloads an artifact into a folder of
-its own, never over its checkout, so nothing a job puts in one can replace the scripts the next runs. The keyed jobs trust
-the plan only for that choice:
+**The key never meets a package tool, or an index it didn't write.** Steps 1–3 run in a job with no secrets
+(`publish.py check`), which writes a plan: which releases passed, and their digests. Each job downloads an artifact into
+a folder of its own, never over its checkout, so nothing a job puts in one can replace the scripts the next runs. The
+keyed jobs trust the plan only for that choice:
 - `sign-rpms` signs a planned `.rpm` only once GitHub confirms its bytes are that release's asset, and runs no package
   tool but `rpmsign`, `rpmkeys` and `rpm -qp` (for the header digests);
 - `index` (no secrets) checks the plan against GitHub and `products.toml` again (full releases of listed products,
-  within `keep`, assets' digests, every apt stanza, which `apt-ftparchive` must give again from the `.deb` files), then
-  runs `createrepo_c`;
-- `sign-index` signs `repomd.xml` and `Release` only after checking that `Release`'s hashes are the site's files, and
-  that `<slug>.repo`, `<slug>.sources`, `_headers`, `_redirects`, `packages.json` (written again from the site's, each
-  entry this repository's own URLs and digests, with the key's fingerprint), the front page (made from that listing)
-  and the served key are exactly what this checkout's templates and key give. Nothing signs those for the client, so a
-  `.repo` with `gpgcheck=0` or a redirect of its own would otherwise undo the signatures. The site may hold nothing
-  else, at any depth, but the index files by name (`rpm/repodata/repomd.xml` and its hashed
-  `primary`, `filelists` and `other`; `deb/dists/stable/Release` and `Packages`), and `repomd.xml` only repomd's own
-  elements: Cloudflare Pages serves every file it is given and runs a `_worker.js`, so anything else could be a page
-  under the site's name. Having checked it, `sign-index` never signs or uploads the index step's folder: it builds a
-  fresh one from only what it checked (the files it made itself, `repomd.xml` with the metadata files
-  it lists by sha256, the files `Release` lists by sha256, and a `Release` of its own listing them: the index step's other
-  `Release` fields, which apt obeys too, never get signed) and signs and uploads that. A check it forgets
-  then leaves a file out of the site rather than letting it in.
-- Before signing, `sign-index` also checks with GitHub itself what the key is about to vouch for: each listed package
-  is a full, not excluded release of a listed product (at most `keep` each), its `.deb` and signed `.rpm` are the
-  assets GitHub holds by digest, and the apt and dnf indexes name exactly those packages and digests: `Packages` and
-  each compressed copy apt may fetch instead, which must be `Packages` itself, read as apt reads it (field names in
-  any case, each once), and `primary.xml` read as dnf's libsolv reads it (element names as written; no doctype, no
-  namespace declared below the root, one name, arch, version, checksum and location per package and none inside
-  `<format>`, epoch 0 and the signed rpm's release and arch), from a `repomd.xml` listing only `primary`, `filelists`
-  and `other`, each at its own path on the site, read as dnf's librepo reads it (element names as written, each once in
-  its `<data>`). libsolv reads `filelists` and `other` with the same parser as `primary`, so a package in either must
-  be a listed rpm by its `pkgid` and hold only what `createrepo_c` writes there: a name or location in one would
-  replace the primary's.
+  within `keep`, assets' digests), downloads each `.deb` and signed `.rpm` by digest, and writes **no index**: only
+  `records.json`, one record a release, holding what the indexes need, read with `rpm -qp --qf` and `dpkg-deb -f`:
+  - the rpm's name, epoch, version, release, arch, size, installed size and sha256, and its Requires, Provides,
+    Obsoletes and Conflicts as `name [op version]` (Requires without `rpmlib()` features or what the package satisfies
+    itself, as `createrepo_c` leaves them out);
+  - the deb's Package, Version, Architecture, Installed-Size, Size and SHA256, and its Pre-Depends, Depends, Recommends,
+    Provides, Conflicts, Breaks and Replaces as lists of clauses;
+- `sign-index` loads `records.json` strictly (a key twice, a key it doesn't know, a missing one, a number that isn't a
+  whole number, are each refused), holds every record to policy, checks it with GitHub, and only then **writes every
+  file of the site itself**, from the checked values alone, in an empty folder, and signs it. The policy:
+  - a product `products.toml` lists, from its repository; a full `vX.Y.Z` release, not excluded, at most `keep` a
+    product, each once; its `.deb` the release's asset and its signed `.rpm` this repository's, by sha256 and size as
+    GitHub gives them;
+  - the package named for the product, at the tag's version (a `.deb` may add a `-revision`), epoch 0, arch `x86_64`
+    or `noarch` (rpm) and `amd64` or `all` (deb);
+  - every string in a narrow charset: `[A-Za-z0-9._+~:-]` for names and versions, and for relations those and
+    `()|,<>=`, space and (rpm file requirements) `/`; `<` and `>` only in an operator. No line break, and none of
+    `&"'`. The writers escape every value even so;
+  - no Obsoletes, Conflicts, Breaks or Replaces: each acts on packages a machine got elsewhere;
+  - Provides only the package's own name, its arch-qualified name (`name(x86-64)`, which rpm adds) and its line's name
+    (`fornax4j-0.4` for any `fornax4j 0.4.x`), at the package's own version; so no file path, soname or other
+    package;
+  - dependencies as below.
+
+  No text from a package reaches an index but those values: descriptions and the maintainer are fixed text made from
+  `products.toml`. The indexes are `rpm/repodata/primary.xml.gz`, `filelists.xml.gz` and `other.xml.gz` (named by
+  their sha256; no files and no changelogs), `repomd.xml`, and `deb/dists/stable/main/binary-amd64/Packages`, `.gz`
+  and `.xz`, and `Release` over them. The setup files (`<slug>.repo`, `<slug>.sources`, `_headers`, `_redirects`), the
+  front page, `packages.json` and the served key come from this checkout's templates and key and the records. Nothing
+  signs those for the client, so a `.repo` with `gpgcheck=0` or a redirect of its own would undo the
+  signatures: no other job writes them. And since `sign-index` writes the site, the site holds nothing else: Cloudflare
+  Pages serves every file it is given and runs a `_worker.js`.
+
+  `sign-index` never parses an index. Five reviews in a row found ways in which its own reading of `createrepo_c`'s and
+  `apt-ftparchive`'s output differed from apt's, dnf's, libsolv's or librepo's (an unchecked `Packages.xz`, field names
+  in any case, repeated fields, namespaced or repeated elements, fields nested in `<format>`, `filelists` and `other`
+  redefining packages, `xml:base`, epochs, `Release`'s other fields). With nothing parsed, there is nothing to read
+  differently: the one reader of each index is the client, and `test/e2e.sh` checks what the clients read
+  (`test/differential.py`).
 - `deploy` publishes only the site `sign-index` built: `sign-index` records a hash over every path and file
   (`scripts/site-hash.sh`), and `deploy` checks the site it downloaded against it before Cloudflare sees it.
 - `_headers` serves everything with `Content-Security-Policy: … sandbox` and no script source, so nothing served under
   the site's name can run script, should a page ever get through.
 
+**Dependencies.** The indexes list no files, so nothing in this repository provides a file path, and the only names a
+package here provides are its own (above). So:
+- **rpm Requires** may name a package, a soname or capability (`libc.so.6()(64bit)`, `rtld(GNU_HASH)`), or a file the
+  distribution's own repositories provide (`/bin/sh`, `/usr/bin/env`, which rpm adds itself), each as
+  `name [op version]` in the charset, or alternatives of those as rpm writes them, `(libXtst or libXtst6)` (no `and`,
+  `if` or `with`, and no paths in them). A path in `/opt` (where the products install), or with a folder or file named
+  for one of this repository's products, or with `.` or `..` in it, is refused.
+- **A dependency between products names the package**, with a version where it needs one: worlds'
+  `fornax4j-0.4 >= 0.4.6`, which `fornax4j` 0.4.x provides as its line's name. Never a file the other product installs.
+- **deb Depends, Pre-Depends and Recommends** are package names only, each `name [(op version)]`, alternatives with
+  ` | `; apt has no file dependencies. No architecture qualifier but `:any`, no `[arch]` restriction.
+- A dependency on a version this repository doesn't publish is not checked here: the client refuses to install the
+  package that has it (`test/e2e.sh` shows both clients doing so).
+
 **What the split doesn't cover, on purpose.** The trust boundary is the key, not every parser:
 - The plan still chooses which releases pass. A check job taken over through a crafted package could name another
   full release of a listed product (one without the marker, say), and it would be signed and listed. That release is
   still our own repository's, with GitHub's digest, and `sign-index` checks it is a full release within `keep`.
-- The index job runs `createrepo_c` and `apt-ftparchive` over product packages. A parser exploit there could shape the
-  rest of the index metadata (dependencies, file lists); `sign-index` checks which packages and digests the indexes
-  name, not every field. apt and dnf still check each package's bytes against them.
+- The index job reads each package with `rpm` and `dpkg-deb`. Taken over through a crafted package, it could put other
+  dependencies or provides in a record, within the policy: a dependency on another package name, a soname or a
+  distribution file, a provide of the package's own names at its own version. It cannot name another package or
+  version, another digest or size, an Obsoletes, Conflicts, Breaks or Replaces, a provide of anything else, or any text
+  that isn't a value of that shape. apt and dnf still check each package's bytes against the indexes, and dnf each
+  rpm's own signature, and rpm and dpkg install from the package's own header, not the index.
 - `index` takes a signed `.rpm` on this repository's releases by its digest. Only `sign-rpms` and the maintainers
   attach files there, and dnf checks every rpm's own signature.
 
@@ -161,7 +192,10 @@ POST https://api.github.com/repos/liberation-data/packages/dispatches
   `products.toml`. It has exactly the `.deb` and `.rpm` assets named there.
 - **The packages:**
   - each package's own name is `package`, and its version is the tag without the `v` (the `.rpm` with no epoch);
-  - each carries the installed-by-package marker (below).
+  - each carries the installed-by-package marker (below);
+  - each keeps to the policy above: no Obsoletes, Conflicts, Breaks or Replaces, provides only its own names, and
+    depends on other products by package name (see **Dependencies**). A release that doesn't is skipped, and a
+    dispatched one fails the run.
 - **The token:** a fine-grained personal access token owned by **liberation-data**, for the repository
   `liberation-data/packages` only, with **Contents: Read and write** (the permission `repository_dispatch` requires).
   It goes in the product repository's `release` environment as `PACKAGES_DISPATCH_TOKEN`.
@@ -308,7 +342,7 @@ The key exists nowhere else.
 
 | Where | Name | Kind | What |
 |---|---|---|---|
-| The repository | `PACKAGES_SIGNING_FINGERPRINT` | variable | The key's fingerprint, checked against the key and `keys/liberation-data.asc` (the `index` job, which has no environment, reads it too) |
+| The repository | `PACKAGES_SIGNING_FINGERPRINT` | variable | The key's fingerprint, checked against the key and `keys/liberation-data.asc` |
 | The `publish` environment (only `main` deploys) | `PACKAGES_SIGNING_KEY` | secret | The armoured private key (from `scripts/new-signing-key.sh`) |
 | The `publish` environment | `CLOUDFLARE_API_TOKEN` | secret | A token for Account › Cloudflare Pages › Edit only |
 | The `publish` environment | `CLOUDFLARE_ACCOUNT_ID` | variable | The Cloudflare account |
@@ -325,13 +359,18 @@ test/signing-key-test.sh <empty folder>   # the key script, with a stub gh and a
 python3 -I test/publish_test.py           # publish.py's checks and release choice, no tools needed
 ```
 
-**`test/e2e.sh`** builds dummy releases in a container with the publish runner's tools, signs them with a throwaway
-key, and publishes them with `scripts/publish.py`'s four steps, as the workflow runs them: `check` and `index` in a
-keyring with no secret key. Spoiled plans and sites must be refused by the step that reads them (`sign-rpms`,
-`index` or `sign-index`). Local stand-ins replace the site (applying the built `_redirects`),
-github.com and GitHub's asset host. Then Fedora and Ubuntu clients:
+**`test/e2e.sh`** builds dummy releases of two products in a container with the publish runner's tools (one,
+`ld-selftest-app`, depends on the other's line, `ld-selftest-1.0 >= 1.0.1`), signs them with a throwaway key, and
+publishes them with `scripts/publish.py`'s four steps, as the workflow runs them: `check` and `index` in a keyring with
+no secret key. Spoiled plans must be refused by the step that reads them (`sign-rpms` or `index`), and spoiled
+`records.json` files by `sign-index`, one for each kind of finding the old index checks had. Local stand-ins replace
+the site (applying the built `_redirects`), github.com and GitHub's asset host. Then Fedora and Ubuntu clients:
 - add the repository as above;
 - install, upgrade and roll back;
+- on clean Fedora (dnf5), EL9 (AlmaLinux, dnf4) and Ubuntu clients, install `ld-selftest-app` and get `ld-selftest`
+  from the repository with it, and refuse the release that needs a version not published;
+- read exactly the records `sign-index` checked: `apt-cache show` and `dnf repoquery` (name, epoch, version, release,
+  arch, location, requires, provides), compared by `test/differential.py`;
 - refuse tampered and unsigned indexes, and a tampered package.
 
 The hosts' logs must show apt and dnf following the redirects to the asset host. All three run on every pull request

@@ -1,4 +1,5 @@
-# The allowlist for test/e2e.sh: one dummy product, liberation-data/selftest, served by the local stand-ins.
+# The allowlist for test/e2e.sh: two dummy products served by the local stand-ins, liberation-data/selftest and
+# liberation-data/selftest-app, whose packages depend on the first's line (ld-selftest-1.0) by name and version.
 owner = "liberation-data"
 packages_repo = "packages"
 keep = 3
@@ -14,3 +15,9 @@ repo = "liberation-data/selftest"
 deb_asset = "ld-selftest-linux-amd64.deb"
 rpm_asset = "ld-selftest-linux-x86_64.rpm"
 exclude = ["v0.8.0"]
+
+[[product]]
+package = "ld-selftest-app"
+repo = "liberation-data/selftest-app"
+deb_asset = "ld-selftest-app-linux-amd64.deb"
+rpm_asset = "ld-selftest-app-linux-x86_64.rpm"

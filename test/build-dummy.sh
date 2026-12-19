@@ -2,9 +2,13 @@
 # Builds the dummy product's packages for test/e2e.sh, the way the real ones are laid out: the app under a folder of
 # /opt whose name has a space, and the installed-by-package marker in /usr/share/<package>/.
 #
-#   build-dummy.sh <release folder> <version> [--no-marker | --obsoletes | --latin1]
+#   [PKG=name] [PREFIX=/opt/...] [DEPENDS=deb-relation REQUIRES=rpm-relation] \
+#     build-dummy.sh <release folder> <version> [--no-marker | --obsoletes | --latin1]
 # (--obsoletes: the .rpm obsoletes another package, which publish.py must refuse; --latin1: the .deb's description has
-# a byte that isn't UTF-8, which publish.py must skip) writes <release folder>/ld-selftest-linux-amd64.deb and ld-selftest-linux-x86_64.rpm. Needs dpkg-deb and rpmbuild.
+# a byte that isn't UTF-8, which publish.py must skip) writes <release folder>/<PKG>-linux-amd64.deb and
+# <PKG>-linux-x86_64.rpm (PKG: ld-selftest). Each provides its line, <PKG>-<major>.<minor>, at its version, as a
+# product others depend on does; DEPENDS and REQUIRES make it depend on another (e.g. 'ld-selftest-1.0 (>= 1.0.1)' and
+# 'ld-selftest-1.0 >= 1.0.1'). Needs dpkg-deb and rpmbuild.
 set -euo pipefail
 out=${1:?usage: build-dummy.sh <release folder> <version> [--no-marker | --obsoletes | --latin1]}
 version=${2:?version}
@@ -14,8 +18,9 @@ obsoletes=no
 [ "${3:-}" = --obsoletes ] && obsoletes=yes
 latin1=no
 [ "${3:-}" = --latin1 ] && latin1=yes
-pkg=ld-selftest
-prefix='/opt/LD Selftest'
+pkg=${PKG:-ld-selftest}
+prefix=${PREFIX:-/opt/LD Selftest}
+line=$pkg-$(cut -d. -f1-2 <<<"$version")
 mkdir -p "$out"
 scratch=$(mktemp -d)
 
@@ -32,10 +37,12 @@ cat > "$root/DEBIAN/control" <<CONTROL
 Package: $pkg
 Version: $version
 Architecture: amd64
+Provides: $line (= $version)
 Maintainer: Package repository self-test <packages@liberation-data.com>
 Description: Package repository self-test
  A dummy package for the package repository's end-to-end test.
 CONTROL
+[ -z "${DEPENDS:-}" ] || printf 'Depends: %s\n' "$DEPENDS" >> "$root/DEBIAN/control"
 [ $latin1 = no ] || printf ' Caf\xe9.\n' >> "$root/DEBIAN/control"
 dpkg-deb --root-owner-group --build "$root" "$out/$pkg-linux-amd64.deb" >/dev/null
 
@@ -51,6 +58,8 @@ mkdir -p "$top/SPECS"
   echo "Summary: Package repository self-test"
   echo "License: Apache-2.0"
   echo "BuildArch: x86_64"
+  echo "Provides: $line = %{version}-%{release}"
+  [ -z "${REQUIRES:-}" ] || echo "Requires: $REQUIRES"
   [ $obsoletes = no ] || echo "Obsoletes: other-product"
   echo "%description"
   echo "A dummy package for the package repository's end-to-end test."

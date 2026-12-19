@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/publish.py's checks that need no packaging tools: the digest check on every download, the
 installed-by-package marker, the rpm header checks, which releases a run picks (and when a dispatched one fails it),
-finding an already signed rpm on GitHub (a stub gh), products.toml's checks, and where publish.yml's jobs put
-the artifacts they download. (test/e2e.sh drives the rest with real packages.)
+finding an already signed rpm on GitHub (a stub gh), products.toml's checks, sign-index's strict reading of
+records.json, its policy and GitHub checks, the indexes it writes (read back, they give exactly the records), and where
+publish.yml's jobs put the artifacts they download. (test/e2e.sh drives the rest with real packages and clients.)
 
   python3 -I test/publish_test.py
 """
@@ -14,12 +15,14 @@ import io
 import json
 import lzma
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 
 spec = importlib.util.spec_from_file_location(
     'publish', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'publish.py'))
@@ -141,7 +144,7 @@ class SelectReleases(unittest.TestCase):
     def setUp(self):
         stubs = {'download': lambda source, asset, cache, label: asset['url'],
                  'inspect_deb': lambda path, product, version, label: None,
-                 'inspect_rpm': self.inspect_rpm}
+                 'inspect_rpm': self.inspect_rpm, 'inspect_record': lambda *a: None}
         for name, fn in stubs.items():
             self.addCleanup(setattr, publish, name, getattr(publish, name))
             setattr(publish, name, fn)
@@ -206,11 +209,11 @@ class SignedAsset(unittest.TestCase):
     def release(self, state):
         return json.dumps({'assets': [{'name': 'other.rpm', 'state': 'uploaded', 'browser_download_url': 'u0'},
                                       {'name': 'app.rpm', 'state': state, 'browser_download_url': 'u',
-                                       'digest': 'sha256:' + 'a' * 64}]})
+                                       'digest': 'sha256:' + 'a' * 64, 'size': 7}]})
 
     def test_uploaded_asset(self):
         self.assertEqual(self.asset(self.release('uploaded')),
-                         {'url': 'u', 'digest': 'sha256:' + 'a' * 64, 'uploaded': True})
+                         {'url': 'u', 'digest': 'sha256:' + 'a' * 64, 'size': 7, 'uploaded': True})
 
     def test_no_asset_yet(self):
         self.assertIsNone(self.asset(self.release('starter')))
@@ -238,7 +241,7 @@ class Planned(unittest.TestCase):
     def plan(**changes):
         r = {'package': 'app', 'repo': 'o/app', 'tag': 'v1.0.0', 'deb_sha256': 'd' * 64, 'rpm_sha256': 'r' * 64,
              'rpm_file': 'app-1.0.0-1.x86_64.rpm', **changes}
-        return {'releases': [r], 'packages': ''}
+        return {'releases': [r]}
 
     def test_good(self):
         self.assertEqual([r['tag'] for _, r, _ in publish.planned(self.cfg, self.plan(), self.source())], ['v1.0.0'])
@@ -292,368 +295,368 @@ class LoadConfig(unittest.TestCase):
                 assert_dies(self, why, self.load, text)
 
 
-class SignIndexSite(unittest.TestCase):
-    """sign-index refuses, before any signing, a site holding anything the index step doesn't write, at any depth: a
-    Pages _worker.js would serve whatever it likes, a page anywhere would be served under the site's name, and the front
-    page is what people copy their setup from."""
+CFG = {'owner': 'o', 'packages_repo': 'packages', 'keep': 2, 'name': 'Example', 'slug': 'example',
+       'url': 'https://packages.example.com',
+       'products': [{'package': 'app', 'repo': 'o/app', 'deb_asset': 'app.deb', 'rpm_asset': 'app.rpm', 'exclude': set()},
+                    {'package': 'kit', 'repo': 'o/kit', 'deb_asset': 'kit.deb', 'rpm_asset': 'kit.rpm',
+                     'exclude': {'v0.9.0'}}]}
 
-    def setUp(self):
-        self.site = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.site)
-        self.out = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.out)
-        with tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False) as f:
-            f.write(LoadConfig.good)
-        self.addCleanup(os.unlink, f.name)
-        self.cfg = publish.load_config(f.name)
-        self.key = os.path.join(self.site, '..', os.path.basename(self.site) + '.asc')
-        with open(self.key, 'wb') as f:
-            f.write(b'key')
-        self.addCleanup(os.unlink, self.key)
-        self.setup = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup')
-        self.write('packages.json', json.dumps(self.listing(), indent=1))
 
-    def write(self, name, text):
-        with open(os.path.join(self.site, name), 'w') as f:
+def record(package='app', version='1.0.0', **change):
+    """A record as the index step writes it for a release of CFG's product; change: {'rpm.key' or 'deb.Key': value}."""
+    line = f'{package}-{".".join(version.split(".")[:2])}'
+    x = {'package': package, 'repo': f'o/{package}', 'version': version,
+         'rpm': {'name': package, 'epoch': 0, 'version': version, 'release': '1', 'arch': 'x86_64', 'size': 10,
+                 'installed_size': 20, 'sha256': 'b' * 64,
+                 'requires': ['/bin/sh', '/usr/bin/env', 'libc.so.6()(64bit)', 'rtld(GNU_HASH)', 'kit-0.4 >= 0.4.6'],
+                 'provides': [f'{package} = {version}-1', f'{package}(x86-64) = {version}-1', f'{line} = {version}-1'],
+                 'obsoletes': [], 'conflicts': []},
+         'deb': {'Package': package, 'Version': version, 'Architecture': 'amd64', 'Installed-Size': 30, 'Size': 11,
+                 'SHA256': 'a' * 64, 'Pre-Depends': [], 'Depends': ['libc6 (>= 2.34)', 'kit-0.4 (>= 0.4.6) | kit'],
+                 'Recommends': [], 'Provides': [f'{line} (= {version})'], 'Conflicts': [], 'Breaks': [], 'Replaces': []}}
+    for k, v in change.items():
+        part, _, key = k.partition('.')
+        if key:
+            x[part][key] = v
+        else:
+            x[part] = v
+    return x
+
+
+class LoadRecords(unittest.TestCase):
+    """records.json is read strictly, so the values sign-index holds to policy are all the file says."""
+
+    def load(self, text):
+        with tempfile.NamedTemporaryFile('w', suffix='.json', delete=False) as f:
             f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        return publish.load_records(f.name)
 
-    @staticmethod
-    def listing(**change):
-        entry = {'package': 'app', 'version': '1.0.0', 'repo': 'o/app',
-                 'deb': 'https://github.com/o/app/releases/download/v1.0.0/app.deb', 'deb_sha256': 'a' * 64,
-                 'rpm': 'https://github.com/o/packages/releases/download/app-v1.0.0/app-1.0.0-1.x86_64.rpm',
-                 'rpm_sha256': 'b' * 64}
-        return {'fingerprint': '0' * 40, 'packages': [{**entry, **change}]}
+    def test_good(self):
+        self.assertEqual(self.load(json.dumps({'records': [record()]})), [record()])
 
-    def expected(self):
-        return publish.expected_site_files(self.cfg, self.setup, self.cfg['url'], 'https://github.com', '0' * 40,
-                                           self.key, self.site)
-
-    def test_a_file_the_index_step_doesnt_write(self):
-        for name, data in self.expected().items():
-            self.write(name, data.decode())
-        self.write('_worker.js', 'export default {}')
-        assert_dies(self, "holds ['_worker.js']", publish.sign_index_step, self.site, self.out, '0' * 40, self.expected(), {})
-
-    def index_tree(self):
-        for name, data in self.expected().items():
-            self.write(name, data.decode())
-        for rel in ('rpm/repodata/repomd.xml', 'rpm/repodata/' + 'a' * 64 + '-primary.xml.gz',
-                    'deb/dists/stable/Release', 'deb/dists/stable/main/binary-amd64/Packages.xz'):
-            os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
-            self.write(rel, '')
-
-    def test_the_index_steps_tree_is_all_expected(self):
-        self.index_tree()
-        self.assertEqual(publish.unexpected_entries(self.site, self.expected()), [])
-
-    def test_anything_else_anywhere_below_is_refused(self):
-        # Pages serves every file it is given: a page under rpm/ or deb/ would phish under the site's name, and a
-        # 404.html would answer every missing path below it.
-        for rel in ('deb/install.html', 'rpm/repodata/404.html', 'deb/pool/app/v1.0.0/app.deb',
-                    'deb/dists/stable/main/binary-amd64/index.html', '_worker.js/index.js', '.well-known/x'):
-            with self.subTest(rel=rel):
-                self.tearDown_site()
-                self.index_tree()
-                os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
-                self.write(rel, 'x')
-                self.assertIn(rel, publish.unexpected_entries(self.site, self.expected()))
-                assert_dies(self, 'which the index step doesn\'t write', publish.sign_index_step, self.site, self.out, '0' * 40,
-                            self.expected(), {})
-
-    def test_a_link_or_an_empty_folder_is_refused(self):
-        self.index_tree()
-        os.symlink('repodata', os.path.join(self.site, 'rpm', 'other'))
-        os.mkdir(os.path.join(self.site, 'functions'))
-        self.assertEqual(publish.unexpected_entries(self.site, self.expected()), ['functions', 'rpm/other'])
-
-    def tearDown_site(self):
-        shutil.rmtree(self.site)
-        os.mkdir(self.site)
-        self.write('packages.json', json.dumps(self.listing(), indent=1))
-
-    def test_repomd_that_could_render_as_a_page(self):
-        good = ('<?xml version="1.0" encoding="UTF-8"?>\n<repomd xmlns="http://linux.duke.edu/metadata/repo" '
-                'xmlns:rpm="http://linux.duke.edu/metadata/rpm"><revision>1</revision><data type="primary">'
-                '<location href="repodata/x-primary.xml.gz"/></data></repomd>\n')
-        path = os.path.join(self.site, 'repomd.xml')
-        self.write('repomd.xml', good)
-        publish.check_repomd(path)
-        for why, text in (
-                ("aren't repomd's", good.replace('<revision>', '<h:script xmlns:h="http://www.w3.org/1999/xhtml">'
-                                                 'alert(1)</h:script><revision>')),
-                ("aren't repomd's", good.replace('<repomd xmlns="http://linux.duke.edu/metadata/repo"',
-                                                 '<repomd xmlns="http://www.w3.org/1999/xhtml"')),
-                ("not createrepo_c's", good.replace('?>\n', '?>\n<?xml-stylesheet href="x.xsl"?>', 1)),
-                ("not createrepo_c's", good.replace('?>\n', '?>\n<!DOCTYPE repomd [<!ENTITY a "a">]>', 1)),
-                ("not createrepo_c's", good.split('?>', 1)[1])):
-            with self.subTest(text=text):
-                self.write('repomd.xml', text)
-                assert_dies(self, why, publish.check_repomd, path)
-
-    def test_a_listing_that_isnt_strings(self):
-        self.write('packages.json', json.dumps({'packages': [{'package': ['app'], 'version': '1.0.0'}]}))
-        assert_dies(self, "is not an index step's listing", self.expected)
-
-    def test_a_listing_that_isnt_the_index_steps(self):
-        # packages.json is served under the site's name: it lists only this repository's own URLs and the key's
-        # fingerprint, and is served as sign-index wrote it again, never as the index step's bytes.
-        other = 'https://github.com/o/packages/releases/download/app-v1.0.0/'
-        for doc in ({**self.listing(), 'fingerprint': '1' * 40}, {**self.listing(), 'extra': 1},
-                    self.listing(rpm='https://evil.example/app.rpm'), self.listing(rpm=other + 'x/../evil.rpm'),
-                    self.listing(deb='https://github.com/o/other/releases/download/v1.0.0/app.deb'),
-                    self.listing(version='1.0.0\n'), self.listing(package='other'), self.listing(deb_sha256='x'),
-                    {**self.listing(), 'packages': [{**self.listing()['packages'][0], 'note': '<script>'}]}):
-            with self.subTest(doc=doc):
-                self.write('packages.json', json.dumps(doc))
-                assert_dies(self, "is not an index step's listing", self.expected)
-        self.write('packages.json', json.dumps(self.listing(), indent=1))
-        self.index_tree()
-        self.write('packages.json', '{"fingerprint": "' + '0' * 40 + '", "packages": [], '
-                   + json.dumps(self.listing(), indent=1)[1:])
-        self.assertEqual(json.loads(self.expected()['packages.json']), self.listing())
-        assert_dies(self, 'packages.json is not what', publish.sign_index_step, self.site, self.out, '0' * 40,
-                    self.expected(), {})
-
-    def test_release_listing_a_file_twice(self):
-        line = ' ' + 'a' * 64 + ' 1 main/binary-amd64/Packages\n'
-        assert_dies(self, 'lists main/binary-amd64/Packages twice', publish.release_hashes, 'SHA256:\n' + line * 2)
-
-    def test_assemble_copies_only_what_repomd_and_release_list(self):
-        def put(rel, data):
-            os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
-            with open(os.path.join(self.site, rel), 'wb') as f:
-                f.write(data)
-        primary = 'repodata/' + hashlib.sha256(b'p').hexdigest() + '-primary.xml.gz'
-        repomd = ('<?xml version="1.0"?>\n<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary">'
-                  '<checksum type="sha256">{}</checksum><location href="{}"/></data></repomd>\n')
-        put('rpm/' + primary, b'p')
-        put('rpm/repodata/' + 'c' * 64 + '-other.xml.gz', b'unlisted')
-        put('rpm/repodata/repomd.xml', repomd.format(hashlib.sha256(b'p').hexdigest(), primary).encode())
-        # The index step's Release carries fields apt obeys besides its hashes: the one signed is sign-index's own.
-        put('deb/dists/stable/Release', b'Acquire-By-Hash: yes\nSigned-By: ' + b'F' * 40 + b'\nSHA256:\n x 1 y\n')
-        put('deb/dists/stable/main/binary-amd64/Packages', b'P')
-        expected = {'index.html': b'front'}
-        publish.assemble(self.site, self.out, expected, {'main/binary-amd64/Packages': (1, 'a' * 64)},
-                         {'Origin': 'O', 'Suite': 'stable'})
-        got = sorted(os.path.relpath(os.path.join(d, n), self.out) for d, _, ns in os.walk(self.out) for n in ns)
-        self.assertEqual(got, sorted(['index.html', 'rpm/' + primary, 'rpm/repodata/repomd.xml',
-                                      'deb/dists/stable/Release', 'deb/dists/stable/main/binary-amd64/Packages']))
-        with open(os.path.join(self.out, 'deb/dists/stable/Release')) as f:
-            self.assertRegex(f.read(), r'\AOrigin: O\nSuite: stable\nDate: \w{3}, \d\d \w{3} \d{4} [\d:]{8} \+0000\n'
-                                       r'SHA256:\n a{64} +1 main/binary-amd64/Packages\n\Z')
-        for why, sha, href in (("is not the file's", '0' * 64, primary),
-                               ('not a metadata file', hashlib.sha256(b'R').hexdigest(), '../deb/dists/stable/Release'),
-                               ('not a metadata file', hashlib.sha256(b'p').hexdigest(), 'repodata/repomd.xml')):
-            with self.subTest(href=href):
-                put('rpm/repodata/repomd.xml', repomd.format(sha, href).encode())
-                assert_dies(self, why, publish.assemble, self.site, tempfile.mkdtemp(dir=self.out), expected, {}, {})
+    def test_refusals(self):
+        good = json.dumps({'records': [record()]})
+        for text, why in (
+                # json.load takes a repeated key's last value, another reader its first.
+                (good.replace('"epoch": 0', '"epoch": 0, "epoch": 1'), 'repeats a key'),
+                (good.replace('{"records"', '{"records": [], "records"'), 'repeats a key'),
+                (good.replace('"size": 10', '"size": NaN'), 'which no record holds'),
+                (good.replace('"size": 10', '"size": 10.0'), 'which no record holds'),
+                ('{"records": [', 'not JSON'),
+                ('[]', 'not {"records"'),
+                (json.dumps({'records': [], 'extra': 1}), 'not {"records"'),
+                ('{"records": []}' + ' ' * publish.RECORDS_MAX, 'more than')):
+            with self.subTest(why=why, text=text[:80]):
+                with self.assertRaisesRegex(publish.Check, why):
+                    self.load(text)
 
 
-class CheckServed(unittest.TestCase):
-    """sign-index checks with GitHub what the indexes it signs name: the listed releases and digests, and that apt's
-    Packages (every compressed copy) and dnf's primary name exactly those, read as dnf's libsolv reads them."""
+class Policy(unittest.TestCase):
+    """Each record held to policy: one case for each way an index read differently by apt, dnf, libsolv or librepo
+    was once found to slip past a parser, recast as a record, and the dependency rules."""
 
-    cfg = {'owner': 'o', 'packages_repo': 'packages', 'keep': 1,
-           'products': [{'package': 'app', 'repo': 'o/app', 'deb_asset': 'app.deb', 'rpm_asset': 'app.rpm',
-                         'exclude': set()}]}
-    rpm_href = 'packages/releases/download/app-v1.0.0/app-1.0.0-1.x86_64.rpm'
-    base = 'https://github.com/o/'
-    stanza = 'Package: app\nVersion: 1.0.0\nArchitecture: amd64\nFilename: pool/app/v1.0.0/app.deb\nSize: 1\n' \
-             'SHA256: ' + 'a' * 64 + '\n'
-    package = ('<package type="rpm"><name>app</name><arch>x86_64</arch><version epoch="0" ver="1.0.0" rel="1"/>'
-               '<checksum type="sha256" pkgid="YES">{sha}</checksum>'
-               '<location xml:base="https://github.com/o/" href="{href}"/><format><rpm:license>x</rpm:license>'
-               '</format></package>')
-    primary = ('<?xml version="1.0" encoding="UTF-8"?>\n<metadata xmlns="http://linux.duke.edu/metadata/common" '
-               'xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="1">{}</metadata>\n')
+    def refused(self, why, *records):
+        with self.assertRaisesRegex(publish.Check, why):
+            publish.check_records(CFG, list(records))
+
+    def test_good(self):
+        self.assertEqual(publish.check_records(CFG, [record(), record('kit', '0.4.6')]), [record(), record('kit', '0.4.6')])
+
+    def test_shape(self):
+        x = record()
+        del x['deb']['Recommends']
+        for why, bad in (
+                ('unknown keys', record(**{'rpm.files': ['/usr/bin/x']})),     # what primary/filelists would list
+                ('unknown keys', record(**{'deb.MD5sum': 'x'})),
+                ('unknown keys', record(extra='x')),
+                ('lacks', x),
+                ('not a whole number', record(**{'rpm.epoch': True})),
+                ('not a whole number', record(**{'deb.Size': '11'})),
+                ('not a whole number', record(**{'rpm.size': -1})),
+                ('not a list of strings', record(**{'rpm.requires': 'bash'})),
+                ('not a list of strings', record(**{'deb.Depends': [['x']]})),
+                ('not a string', {**record(), 'version': 1}),
+                ('not an object', 'app')):
+            with self.subTest(why=why, bad=bad):
+                self.refused(why, bad)
+
+    def test_characters(self):
+        # Nothing that could be markup, an entity, a quote or a line break, wherever it is.
+        for key, value in (('rpm.release', '1\nEpoch: 9'), ('rpm.release', '1"/><x'), ('deb.Version', "1.0.0'"),
+                           ('deb.Depends', ['libc6 &amp; x']), ('rpm.requires', ['a\tb']),
+                           ('rpm.requires', ['x' * (publish.LONGEST + 1)])):
+            with self.subTest(key=key, value=value):
+                self.refused('outside the characters', record(**{key: value}))
+        self.refused('not package names', record(**{'deb.Depends': ['libc6 <x>']}))
+        self.refused('outside the characters', record(**{'deb.Depends': ['libc6 (>= 2.34) [amd64]']}))
+        self.refused('not "name \\[op version\\]"', record(**{'rpm.requires': ['<x>']}))
+        self.refused('Provides', record(**{'rpm.provides': ['app = 1.0.0-1<']}))
+
+    def test_identity(self):
+        for why, bad in (
+                ('is not a product', record(**{'package': 'bash', 'repo': 'o/bash'})),
+                ('is not a product', record(repo='o/kit')),
+                ('not a publishable', record(version='1.0')),
+                ('not a publishable', record('kit', '0.9.0')),                                # excluded
+                ('not the release', record(**{'rpm.version': '1.0.1'})),
+                ('not the release', record(**{'deb.Package': 'kit'})),
+                ('not the release', record(**{'deb.Version': '1:1.0.0'})),                    # a deb epoch
+                ('has epoch 1', record(**{'rpm.epoch': 1})),
+                ('is not one of', record(**{'rpm.arch': 'src'})),
+                ('is not one of', record(**{'deb.Architecture': 'i386'})),
+                ('usable file name', record(**{'rpm.release': '1+git~x'})),
+                ('size or sha256', record(**{'rpm.sha256': 'B' * 64})),
+                ('size or SHA256', record(**{'deb.Size': 0}))):
+            with self.subTest(why=why):
+                self.refused(why, bad)
+        self.assertTrue(publish.check_records(CFG, [record(**{'deb.Version': '1.0.0-2', 'deb.Architecture': 'all',
+                                                               'deb.Provides': ['app-1.0 (= 1.0.0-2)'],
+                                                               'rpm.arch': 'noarch', 'rpm.provides': ['app']})]))
+
+    def test_relations_that_act_on_other_packages(self):
+        for key, why in (('rpm.obsoletes', 'Obsoletes'), ('rpm.conflicts', 'Conflicts'), ('deb.Conflicts', 'Conflicts'),
+                         ('deb.Breaks', 'Breaks'), ('deb.Replaces', 'Replaces')):
+            with self.subTest(key=key):
+                self.refused(why, record(**{key: ['bash']}))
+
+    def test_provides_only_its_own_names(self):
+        for key, value in (('rpm.provides', ['bash']), ('rpm.provides', ['/usr/bin/app']), ('rpm.provides', ['app = 9.0.0-1']),
+                           ('rpm.provides', ['app = 1:1.0.0-1']), ('rpm.provides', ['app = 1.0.0-2']),
+                           ('rpm.provides', ['app >= 1.0.0']), ('rpm.provides', ['app-0.4 = 1.0.0-1']),
+                           ('rpm.provides', ['kit']), ('deb.Provides', ['bash']), ('deb.Provides', ['app (= 9.0.0)']),
+                           ('deb.Provides', ['app-1.0 (>= 1.0.0)']), ('deb.Provides', ['app:any'])):
+            with self.subTest(key=key, value=value):
+                self.refused('Provides', record(**{key: value}))
+
+    def test_dependencies(self):
+        # rpm: package names, sonames and the distribution's files; never a path of this repository's products, which
+        # nothing here provides. deb: package names only, alternatives allowed.
+        for value in (['/opt/App/run'], ['/usr/share/app/x'], ['/usr/lib/kit/libx.so'], ['/usr/bin/../../opt/x'],
+                      ['/usr/bin/App-helper']):
+            with self.subTest(value=value):
+                self.refused('a path of this repository', record(**{'rpm.requires': value}))
+        for value in (['(gtk3 and nss)'], ['(gtk3 if nss)'], ['(gtk3)'], ['(/bin/sh or bash)'], ['((a or b) or c)'],
+                      ['(a or b) or c'], ['app >= '], ['app >= 1.0-1-2'], ['app => 1.0'], ['app>=1.0']):
+            with self.subTest(value=value):
+                self.refused('not "name', record(**{'rpm.requires': value}))
+        for key in ('deb.Depends', 'deb.Pre-Depends', 'deb.Recommends'):
+            for value in (['/bin/sh'], ['libc6 (> 2.34)'], ['a|b'], ['A'], ['x (>= )']):
+                with self.subTest(key=key, value=value):
+                    self.refused('not package names', record(**{key: value}))
+        publish.check_records(CFG, [record(**{'rpm.requires': ['bash >= 1:5.0-1', 'perl(Foo::Bar)', '/etc/os-release',
+                                                               '(libXtst or libXtst6)', '(a >= 1.0 or b.so()(64bit))'],
+                                              'deb.Pre-Depends': ['dpkg (>= 1.15)'],
+                                              'deb.Recommends': ['libappindicator3-1:any | ayatana (<< 2~)']})])
+
+    def test_the_listing(self):
+        self.refused('listed twice', record(), record())
+        self.refused('more than keep = 2', record(), record(version='1.0.1'), record(version='1.0.2'))
+
+
+class Served(unittest.TestCase):
+    """sign-index checks each record with GitHub: a full release, its .deb and the signed .rpm by sha256 and size."""
 
     def setUp(self):
-        self.site = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.site)
-        self.listing = [{'package': 'app', 'version': '1.0.0', 'repo': 'o/app',
-                         'deb': 'https://github.com/o/app/releases/download/v1.0.0/app.deb', 'deb_sha256': 'a' * 64,
-                         'rpm': 'https://github.com/' + 'o/' + self.rpm_href, 'rpm_sha256': 'b' * 64}]
-        self.full = True
-        self.put_packages(self.stanza)
-        self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)))
-
-    def put(self, rel, data):
-        os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
-        with open(os.path.join(self.site, rel), 'wb') as f:
-            f.write(data)
-
-    def put_packages(self, text, xz=None):
-        b = 'deb/dists/stable/main/binary-amd64/Packages'
-        self.put(b, text.encode())
-        self.put(b + '.gz', gzip.compress(text.encode()))
-        self.put(b + '.xz', lzma.compress((text if xz is None else xz).encode()))
-
-    extension = ('<?xml version="1.0" encoding="UTF-8"?>\n<{root} xmlns="http://linux.duke.edu/metadata/{kind}" '
-                 'packages="1"><package pkgid="{sha}" name="app" arch="x86_64"><version epoch="0" ver="1.0.0" '
-                 'rel="1"/>{body}</package></{root}>\n')
-
-    def put_primary(self, xml, gz=None, kinds=('primary', 'filelists', 'other'), filelists=None, other=None):
-        # kinds: primary first
-        docs = {'filelists': filelists or self.extension.format(root='filelists', kind='filelists', sha='b' * 64,
-                                                                 body='<file>/opt/app/app</file>'),
-                'other': other or self.extension.format(root='otherdata', kind='other', sha='b' * 64,
-                                                         body='<changelog author="a" date="1">x</changelog>')}
-        data = [('primary', gz if gz is not None else gzip.compress(xml.encode()))] + [
-            (k, gzip.compress(docs.get(k, '').encode())) for k in kinds[1:]]
-        hrefs = []
-        for kind, body in data:
-            href = f'repodata/{hashlib.sha256(body + kind.encode()).hexdigest()}-{kind}.xml.gz'
-            self.put('rpm/' + href, body)
-            hrefs.append(f'<data type="{kind}"><checksum type="sha256">x</checksum><location href="{href}"/></data>')
-        self.put('rpm/repodata/repomd.xml', ('<?xml version="1.0" encoding="UTF-8"?>\n<repomd '
-                 'xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">'
-                 + ''.join(hrefs) + '</repomd>\n').encode())
+        self.full, self.deb, self.rpm = True, {'digest': 'sha256:' + 'a' * 64, 'size': 11, 'uploaded': True}, \
+            {'digest': 'sha256:' + 'b' * 64, 'size': 10, 'uploaded': True}
 
     def source(self):
         test = self
 
         class S:
             def releases(self, repo):
-                return [{'tag': 'v1.0.0', 'full': test.full, 'assets': {
-                    'app.deb': {'digest': 'sha256:' + 'a' * 64, 'uploaded': True}}}]
+                return [{'tag': 'v1.0.0', 'full': test.full, 'assets': {'app.deb': test.deb}}] if repo == 'o/app' else []
 
             def signed_asset(self, repo, tag, name):
-                return {'digest': 'sha256:' + 'b' * 64, 'uploaded': True} if (repo, tag) == ('o/packages', 'app-v1.0.0') \
-                    else None
+                ok = (repo, tag, name) == ('o/packages', 'app-v1.0.0', 'app-1.0.0-1.x86_64.rpm')
+                return test.rpm if ok else None
         return S()
 
-    def check(self):
-        publish.check_served(self.cfg, self.site, self.source(), 'https://github.com', self.listing)
-
     def test_good(self):
-        self.check()
+        publish.check_served(CFG, [record()], self.source())
 
-    def test_releases_and_digests_github_doesnt_vouch_for(self):
-        self.full = False
-        assert_dies(self, 'not a full release', self.check)
-        self.full = True
-        self.listing[0]['rpm_sha256'] = 'c' * 64
-        assert_dies(self, 'is not the listed signed rpm', self.check)
-
-    def test_a_compressed_packages_that_isnt_packages(self):
-        # apt reads Packages.xz when Release lists it: an extra stanza there must not pass because Packages is right.
-        self.put_packages(self.stanza, xz=self.stanza + '\n' + self.stanza.replace('v1.0.0', 'v0.9.0'))
-        assert_dies(self, 'Packages.xz is not Packages', self.check)
-
-    def test_a_field_apt_reads_that_this_check_would_not(self):
-        # apt reads field names without case or blanks before the colon, and a repeated field as its last: either
-        # would point apt at another asset, with its hash, under a stanza this check took as the listed one.
-        for extra in ('sha256: ' + 'c' * 64, 'SHA256 : ' + 'c' * 64, 'filename: pool/app/v0.9.0/app.deb'):
-            with self.subTest(extra=extra):
-                self.put_packages(self.stanza + extra + '\n')
-                assert_dies(self, "isn't one field", self.check)
-
-    def test_a_bomb_is_refused_unread(self):
-        self.put('deb/dists/stable/main/binary-amd64/Packages.gz', gzip.compress(b'\0' * (publish.INDEX_MAX + 2)))
-        assert_dies(self, 'expands to more than', self.check)
+    def test_refusals(self):
+        for why, change in (('not a full release', lambda: setattr(self, 'full', False)),
+                            ('is the listed one', lambda: self.deb.update(digest='sha256:' + 'c' * 64)),
+                            ('is the listed one', lambda: self.deb.update(size=12)),
+                            ('is the listed one', lambda: self.deb.update(uploaded=False)),
+                            ('not the listed signed rpm', lambda: self.rpm.update(digest='sha256:' + 'c' * 64)),
+                            ('not the listed signed rpm', lambda: self.rpm.update(size=9))):
+            with self.subTest(why=why):
+                self.setUp()
+                change()
+                assert_dies(self, why, publish.check_served, CFG, [record()], self.source())
         self.setUp()
-        self.put_primary('', gz=gzip.compress(b' ' * (publish.INDEX_MAX + 2)))
-        assert_dies(self, 'expands to more than', self.check)
+        assert_dies(self, 'is the listed one', publish.check_served, CFG, [record(version='1.0.1')], self.source())
+        assert_dies(self, 'not the listed signed rpm', publish.check_served, CFG,
+                    [record(**{'rpm.release': '2'})], self.source())
 
-    def test_primary_that_says_one_thing_to_this_check_and_another_to_dnf(self):
-        good = self.package.format(sha='b' * 64, href=self.rpm_href)
-        other = self.package.format(sha='c' * 64, href=self.rpm_href.replace('1.0.0', '0.9.0'))
-        for why, xml in (
-                ('not a listed signed rpm', self.primary.format(good + other)),
-                # Namespaces: a reader that processes them would skip this package, and libsolv, which doesn't, reads it.
-                ('namespace below its root', self.primary.format(good + other.replace(
-                    '<package ', '<package xmlns="urn:x" '))),
-                ('beside its packages', self.primary.format(good + other.replace('<package ', '<x:package ', 1)
-                                                            .replace('</package>', '</x:package>'))),
-                ("root is not createrepo_c's", self.primary.format(good).replace('metadata/common"', 'x"', 1)),
-                # A second checksum or location: one reader takes the first, another the last.
-                ('exactly one', self.primary.format(good.replace('</package>', '<checksum type="sha256">'
-                                                                 + 'c' * 64 + '</checksum></package>'))),
-                ('exactly one', self.primary.format(good.replace('</package>', '<location href="x"/></package>'))),
-                ('exactly one', self.primary.format(good.replace('<name>app</name>', ''))),
-                ('not a listed signed rpm', self.primary.format(good.replace('ver="1.0.0"', 'ver="9.0.0"'))),
-                # The rest of the version dnf compares: either would rank this release above later ones.
-                ('not a listed signed rpm', self.primary.format(good.replace('epoch="0"', 'epoch="9"'))),
-                ('not a listed signed rpm', self.primary.format(good.replace('rel="1"', 'rel="1.x86_64"'))),
-                ('not a listed signed rpm', self.primary.format(good.replace('<arch>x86_64<', '<arch>src<'))),
-                ('not a listed signed rpm', self.primary.format(good.replace(' xml:base="https://github.com/o/"', ''))),
-                ('not a listed signed rpm', self.primary.format(good.replace('github.com/o/', 'evil.example/'))),
-                ('leaves out a listed signed rpm', self.primary.format('')),
-                ('has a doctype', self.primary.format(good).replace(
-                    '\n<metadata', '\n<!DOCTYPE m [<!ENTITY a "aaaa">]>\n<metadata')),
-                # libsolv reads a field inside <format> as the package's own, last one winning.
-                ('inside a package', self.primary.format(good.replace(
-                    '<format>', '<format><location xml:base="https://evil.example/" href="x.rpm"/>'))),
-                ('inside a package', self.primary.format(good.replace('<format>', '<format><version epoch="9"/>'))),
-                # libsolv drops a field's text at an element inside it: an empty name, or no checksum to verify.
-                ('inside a package', self.primary.format(good.replace('<name>app</name>', '<name>app<x/></name>'))),
-                # A package with a pkgid is, to libsolv, more about the package with that checksum.
-                ('beside its packages', self.primary.format(good + other.replace(
-                    '<package type="rpm">', f'<package type="rpm" pkgid="{"b" * 64}">')))):
-            with self.subTest(why=why, xml=xml):
-                self.put_primary(xml)
-                assert_dies(self, why, self.check)
 
-    def test_filelists_or_other_that_dnf_would_read_as_more_than_files_or_changes(self):
-        # dnf reads filelists and other with libsolv's primary parser: a package there without a listed pkgid is one of
-        # its own, and a name, checksum or location there replaces the primary's.
-        for kind, root, body in (('filelists', 'filelists', '<file>/opt/app/app</file>'),
-                                 ('other', 'otherdata', '<changelog author="a" date="1">x</changelog>')):
-            good = self.extension.format(root=root, kind=kind, sha='b' * 64, body=body)
-            for why, xml in (
-                    ("isn't createrepo_c's", good.replace(f' pkgid="{"b" * 64}"', '')),
-                    ("isn't createrepo_c's", good.replace('b' * 64, 'c' * 64)),
-                    ("isn't createrepo_c's", good.replace(body, body + '<location xml:base="https://evil.example/" '
-                                                                       'href="x.rpm"/>')),
-                    ("isn't createrepo_c's", good.replace(body, body + '<name>bash</name>')),
-                    ("isn't createrepo_c's", good.replace(body, '<x>' + body + '</x>')),
-                    ("isn't createrepo_c's", good.replace('<version ', '<version xmlns="urn:x" ')),
-                    ("isn't createrepo_c's", good.replace(f'<package pkgid', '<package type="rpm" pkgid')),
-                    ("isn't createrepo_c's", good.replace(f'</{root}>', '<package><name>bash</name></package>'
-                                                                       f'</{root}>')),
-                    ("isn't createrepo_c's", good.replace(f'metadata/{kind}"', 'metadata/common"')),
-                    ('has a doctype', good.replace(f'\n<{root}', f'\n<!DOCTYPE m [<!ENTITY a "a">]>\n<{root}'))):
-                with self.subTest(kind=kind, xml=xml):
-                    self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)),
-                                     **{kind: xml})
-                    assert_dies(self, why, self.check)
+class Writers(unittest.TestCase):
+    """The indexes sign-index writes, read back with readers of their own here: they give exactly the records, and the
+    repomd.xml and Release hashes are the files'."""
 
-    def test_repomd_that_says_one_thing_to_this_check_and_another_to_dnf(self):
-        # librepo reads element names as written and takes a repeated one's last: a second checksum and location, or
-        # one in another namespace, would have dnf fetch, as primary, a file this check never read as one.
-        self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)))
-        path = os.path.join(self.site, 'rpm/repodata/repomd.xml')
-        with open(path) as f:
-            xml = f.read()
-        second = '<checksum type="sha256">y</checksum><location href="repodata/y-filelists.xml.gz"/>'
-        for text in (xml.replace('</data>', second + '</data>', 1),
-                     xml.replace('</data>', '<location xmlns="http://linux.duke.edu/metadata/rpm" '
-                                            'href="repodata/y-filelists.xml.gz"/></data>', 1),
-                     xml.replace('</data>', '<rpm:location href="repodata/y-filelists.xml.gz"/></data>', 1),
-                     xml.replace('<data ', '<rpm:data ', 1).replace('</data>', '</rpm:data>', 1)):
-            with self.subTest(text=text):
-                with open(path, 'w') as f:
-                    f.write(text)
-                assert_dies(self, "aren't repomd's", self.check)
+    records = [record(**{'rpm.requires': record()['rpm']['requires'] + ['(libXtst or libXtst6)']}),
+               record(version='0.9.0', **{'deb.Depends': [], 'rpm.requires': []}), record('kit', '0.4.6')]
 
-    def test_repomd_location_elsewhere(self):
-        self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)))
-        path = os.path.join(self.site, 'rpm/repodata/repomd.xml')
-        with open(path) as f:
-            xml = f.read()
-        with open(path, 'w') as f:
-            f.write(xml.replace('<location href', '<location xml:base="https://elsewhere.example/" href', 1))
-        assert_dies(self, 'repomd.xml lists', self.check)
+    def files(self):
+        return publish.index_files(CFG, 'https://github.com', self.records, 1700000000)
 
-    def test_repomd_that_lists_a_primary_dnf_might_take_instead(self):
-        for kinds in (('primary', 'filelists', 'other', 'primary_zck'), ('primary', 'filelists', 'other', 'other'),
-                      ('primary', 'filelists')):
-            with self.subTest(kinds=kinds):
-                self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)),
-                                 kinds=kinds)
-                assert_dies(self, 'repomd.xml', self.check)
+    def test_apt_round_trip(self):
+        files = self.files()
+        text = files['deb/dists/stable/main/binary-amd64/Packages']
+        self.assertEqual(gzip.decompress(files['deb/dists/stable/main/binary-amd64/Packages.gz']), text)
+        self.assertEqual(lzma.decompress(files['deb/dists/stable/main/binary-amd64/Packages.xz']), text)
+        stanzas = [dict(line.split(': ', 1) for line in s.splitlines()) for s in text.decode().split('\n\n')]
+        want = []
+        for x in self.records:
+            d = x['deb']
+            w = {'Package': d['Package'], 'Version': d['Version'], 'Architecture': d['Architecture'],
+                 'Installed-Size': str(d['Installed-Size']), 'Size': str(d['Size']), 'SHA256': d['SHA256'],
+                 'Filename': f'pool/{x["package"]}/v{x["version"]}/{x["package"]}.deb',
+                 'Maintainer': 'Example', 'Description': f'{x["package"]} {x["version"]} from Example '
+                                                         '(https://packages.example.com)'}
+            w.update({k: ', '.join(d[k]) for k in ('Pre-Depends', 'Depends', 'Recommends', 'Provides') if d[k]})
+            want.append(w)
+        self.assertEqual(stanzas, want)
+        release = files['deb/dists/stable/Release'].decode()
+        listed = re.findall(r'^ ([0-9a-f]{64}) +(\d+) (\S+)$', release, re.M)
+        self.assertEqual(sorted(n for _, _, n in listed), ['main/binary-amd64/Packages', 'main/binary-amd64/Packages.gz',
+                                                            'main/binary-amd64/Packages.xz'])
+        for digest, size, name in listed:
+            body = files['deb/dists/stable/' + name]
+            self.assertEqual((hashlib.sha256(body).hexdigest(), len(body)), (digest, int(size)))
+        self.assertRegex(release, r'\AOrigin: Example\nLabel: Example\nSuite: stable\nCodename: stable\n'
+                                  r'Architectures: amd64\nComponents: main\nDescription: Example packages: '
+                                  r'https://packages.example.com\nDate: Tue, 14 Nov 2023 22:13:20 \+0000\nSHA256:\n')
 
+    def metadata(self):
+        files = self.files()
+        ns = {'r': 'http://linux.duke.edu/metadata/repo', 'c': 'http://linux.duke.edu/metadata/common',
+              'rpm': 'http://linux.duke.edu/metadata/rpm'}
+        repomd = ET.fromstring(files['rpm/repodata/repomd.xml'])
+        docs = {}
+        for data in repomd.findall('r:data', ns):
+            href = data.find('r:location', ns).get('href')
+            body = files['rpm/' + href]
+            self.assertEqual(hashlib.sha256(body).hexdigest(), data.find('r:checksum', ns).text)
+            self.assertEqual(href, f'repodata/{hashlib.sha256(body).hexdigest()}-{data.get("type")}.xml.gz')
+            docs[data.get('type')] = ET.fromstring(gzip.decompress(body))
+        self.assertEqual(sorted(docs), ['filelists', 'other', 'primary'])
+        self.assertEqual(sorted(files), sorted(['rpm/repodata/repomd.xml', 'deb/dists/stable/Release']
+                                               + ['rpm/' + d.find('r:location', ns).get('href')
+                                                  for d in repomd.findall('r:data', ns)]
+                                               + ['deb/dists/stable/main/binary-amd64/Packages' + e
+                                                  for e in ('', '.gz', '.xz')]))
+        return docs, ns
+
+    @staticmethod
+    def relation(e):
+        """An <rpm:entry> back as the record's "name [op version]"."""
+        if not e.get('flags'):
+            return e.get('name')
+        op = {v: k for k, v in publish.RPM_FLAGS.items()}[e.get('flags')]
+        evr = ('' if e.get('epoch') == '0' else e.get('epoch') + ':') + e.get('ver') + (
+            '-' + e.get('rel') if e.get('rel') else '')
+        return f'{e.get("name")} {op} {evr}'
+
+    def test_dnf_round_trip(self):
+        docs, ns = self.metadata()
+        got = []
+        for pkg in docs['primary'].findall('c:package', ns):
+            v, loc = pkg.find('c:version', ns), pkg.find('c:location', ns)
+            fmt = pkg.find('c:format', ns)
+            rel = {k: [self.relation(e) for e in fmt.findall(f'rpm:{k}/rpm:entry', ns)] for k in ('requires', 'provides')}
+            got.append({'name': pkg.find('c:name', ns).text, 'arch': pkg.find('c:arch', ns).text,
+                        'epoch': int(v.get('epoch')), 'version': v.get('ver'), 'release': v.get('rel'),
+                        'sha256': pkg.find('c:checksum', ns).text, 'size': int(pkg.find('c:size', ns).get('package')),
+                        'installed_size': int(pkg.find('c:size', ns).get('installed')),
+                        'location': loc.get('{http://www.w3.org/XML/1998/namespace}base') + loc.get('href'),
+                        'files': [f.text for f in pkg.iter('{http://linux.duke.edu/metadata/common}file')], **rel})
+        want = [{**{k: x['rpm'][k] for k in ('name', 'arch', 'epoch', 'version', 'release', 'sha256', 'size',
+                                             'installed_size', 'requires', 'provides')},
+                 'location': f'https://github.com/o/packages/releases/download/{x["package"]}-v{x["version"]}/'
+                             f'{x["package"]}-{x["version"]}-1.x86_64.rpm', 'files': []} for x in self.records]
+        self.assertEqual(got, want)
+        for kind in ('filelists', 'other'):
+            pkgs = list(docs[kind])
+            self.assertEqual([p.get('pkgid') for p in pkgs], [x['rpm']['sha256'] for x in self.records])
+            self.assertEqual([[c.tag.split('}')[1] for c in p] for p in pkgs], [['version']] * len(self.records))
+
+    def test_everything_is_escaped(self):
+        # The charset leaves nothing to escape; the writers escape anyway, so an unchecked value could not make markup.
+        x = record(**{'rpm.release': '1"<&\'>', 'rpm.requires': [], 'rpm.provides': []})
+        primary = gzip.decompress(next(v for k, v in publish.index_files(CFG, 'https://github.com', [x], 0).items()
+                                       if k.endswith('-primary.xml.gz')))
+        pkg = ET.fromstring(primary).find('{http://linux.duke.edu/metadata/common}package')
+        self.assertEqual(pkg.find('{http://linux.duke.edu/metadata/common}version').get('rel'), '1"<&\'>')
+        self.assertEqual(len(list(pkg)), 12)
+
+
+class SignIndex(unittest.TestCase):
+    """sign-index writes the whole site from checked records in an empty folder: the setup files and front page from
+    this checkout's templates, packages.json from the records, the indexes, and nothing from the steps before it."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.key = os.path.join(self.dir, 'key.asc')
+        with open(self.key, 'wb') as f:
+            f.write(b'key')
+        self.setup = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup')
+
+    def test_site_files(self):
+        files = publish.site_files(CFG, [record()], self.setup, CFG['url'], 'https://github.com', '0' * 40, self.key, 0)
+        self.assertEqual(sorted(k for k in files if '/' not in k),
+                         ['_headers', '_redirects', 'example.asc', 'example.repo', 'example.sources', 'index.html',
+                          'packages.json'])
+        self.assertEqual(json.loads(files['packages.json']), {'fingerprint': '0' * 40, 'packages': [
+            {'package': 'app', 'version': '1.0.0', 'repo': 'o/app',
+             'deb': 'https://github.com/o/app/releases/download/v1.0.0/app.deb', 'deb_sha256': 'a' * 64,
+             'rpm': 'https://github.com/o/packages/releases/download/app-v1.0.0/app-1.0.0-1.x86_64.rpm',
+             'rpm_sha256': 'b' * 64}]})
+        self.assertIn(b'gpgcheck=1', files['example.repo'])
+        self.assertEqual(files['example.asc'], b'key')
+
+    def test_refuses_before_writing(self):
+        records = os.path.join(self.dir, 'records.json')
+        with open(records, 'w') as f:
+            json.dump({'records': [record(**{'rpm.obsoletes': ['bash']})]}, f)
+        out = os.path.join(self.dir, 'out')
+        assert_dies(self, 'Obsoletes', publish.sign_index_step, CFG, records, None, out, 'https://github.com',
+                    CFG['url'], self.setup, self.key, '0' * 40)
+        self.assertEqual(os.listdir(out), [])
+        with open(os.path.join(out, 'x'), 'w') as f:
+            f.write('x')
+        assert_dies(self, 'must be empty', publish.sign_index_step, CFG, records, None, out, 'https://github.com',
+                    CFG['url'], self.setup, self.key, '0' * 40)
+
+
+class Extract(unittest.TestCase):
+    """What the index step reads from a package, with rpm and dpkg-deb stubbed."""
+
+    def test_rpm_requires_leave_out_what_the_package_satisfies_itself(self):
+        answers = {'%{NAME}\\n%{EPOCH}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n%{LONGSIZE}\\n': 'app\n(none)\n1.0.0\n1\nx86_64\n7\n',
+                   '[%{REQUIRENEVRS}\\n]': 'rpmlib(PayloadIsZstd) <= 5.4.18-1\n/bin/sh\nlibbundled.so()(64bit)\n'
+                                           '/opt/App/run\nkit-0.4 >= 0.4.6\n/bin/sh\n',
+                   '[%{PROVIDENEVRS}\\n]': 'app = 1.0.0-1\nlibbundled.so()(64bit)\n',
+                   '[%{OBSOLETENEVRS}\\n]': '', '[%{CONFLICTNEVRS}\\n]': 'x\n'}
+        for name, fn in (('rpm_query', lambda path, fmt: answers[fmt]), ('out', lambda cmd: '/opt/App/run\n'),
+                         ('sha256', lambda path: 'b' * 64)):
+            self.addCleanup(setattr, publish, name, getattr(publish, name))
+            setattr(publish, name, fn)
+        with tempfile.NamedTemporaryFile() as f:
+            r = publish.rpm_record(f.name)
+        self.assertEqual(r, {'name': 'app', 'epoch': 0, 'version': '1.0.0', 'release': '1', 'arch': 'x86_64', 'size': 0,
+                             'installed_size': 7, 'sha256': 'b' * 64, 'requires': ['/bin/sh', 'kit-0.4 >= 0.4.6'],
+                             'provides': ['app = 1.0.0-1', 'libbundled.so()(64bit)'], 'obsoletes': [],
+                             'conflicts': ['x']})
+
+    def test_deb_relations(self):
+        self.assertEqual(publish.deb_relations('libc6 (>=2.34),  a|b (<< 2) ,, c:any'),
+                         ['libc6 (>= 2.34)', 'a | b (<< 2)', 'c:any'])
+        self.assertEqual(publish.deb_relations(''), [])
 
 class SiteHash(unittest.TestCase):
     """scripts/site-hash.sh: deploy publishes only the site whose hash sign-index recorded, so any change to a path,
@@ -715,8 +718,8 @@ class Workflow(unittest.TestCase):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.github', 'workflows', 'publish.yml')
         with open(path) as f:
             job = f.read().split('\n  sign-index:\n', 1)[1].split('\n  deploy:\n', 1)[0]
-        self.assertIn('--site "$RUNNER_TEMP/site-unsigned" --out site ', job)
-        self.assertIn('path: ${{ runner.temp }}/site-unsigned\n', job.split('name: The signing key')[0])
+        self.assertIn('--records "$RUNNER_TEMP/records/records.json" --out site ', job)
+        self.assertIn('path: ${{ runner.temp }}/records\n', job.split('name: The signing key')[0])
         self.assertTrue(job.rstrip().endswith('name: site\n          path: site\n          retention-days: 14\n'
                                               '          if-no-files-found: error'))
 

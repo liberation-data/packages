@@ -9,11 +9,13 @@
 #
 # Five jobs, so that the signing key is never in a job that reads a package with a package tool, and no job has two
 # secrets (scripts/publish.py describes each step):
-#   check       no secret    downloads every candidate release and checks it with dpkg-deb, rpm, cpio, apt-ftparchive
+#   check       no secret    downloads every candidate release and checks it with dpkg-deb, rpm and cpio
 #   sign-rpms   the key      signs each planned .rpm not yet signed (rpmsign), once GitHub confirms its bytes
-#   index       no secret    checks the plan against GitHub again (apt-ftparchive) and builds the unsigned site (createrepo_c)
-#   sign-index  the key      signs repomd.xml and Release, once Release's hashes, the setup files, the front page and the
-#                            site's file list (nothing but what index writes, at any depth) check out
+#   index       no secret    checks the plan against GitHub again and writes records.json: each package's name, version,
+#                            size, digest and relations, read with dpkg-deb -f and rpm -qp --qf. It writes no index.
+#   sign-index  the key      loads records.json strictly, holds each record to policy and to GitHub, then writes every
+#                            index and the rest of the site itself, from those values only, and signs it. It parses no
+#                            index, and no package tool's output reaches the site but through a checked record.
 #   deploy      Cloudflare   deploys a preview, checks it, deploys it live, checks that, and rolls back if that fails
 # No job restores a cache. The keyed and deploy jobs run in the `publish` environment, which only `main` may use. One
 # run at a time: a run that a newer one replaces while waiting loses nothing, since every run rebuilds every product.
@@ -71,7 +73,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            rpm rpm2cpio cpio apt-utils dpkg-dev gnupg
+            rpm rpm2cpio cpio dpkg-dev gnupg
 
       - name: Check
         env:
@@ -143,7 +145,7 @@ jobs:
           if-no-files-found: error
 
   index:
-    name: Build the indexes (no secrets)
+    name: Read the packages' records (no secrets)
     needs: [check, sign-rpms]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -166,32 +168,29 @@ jobs:
       - name: Tools
         run: |
           sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-            createrepo-c apt-utils gnupg
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends rpm
 
-      - name: Build
+      - name: Records
         env:
           GH_TOKEN: ${{ github.token }}
-          SIGNING_FPR: ${{ vars.PACKAGES_SIGNING_FINGERPRINT }}
         run: |
           set -euo pipefail
-          slug=$(python3 -I -c 'import tomllib; print(tomllib.load(open("products.toml", "rb"))["site"]["slug"])')
           mkdir -p work
-          python3 -I scripts/publish.py index --config products.toml --work work --public-key "keys/$slug.asc" \
-            --key-fpr "$SIGNING_FPR" --plan "$RUNNER_TEMP/plan/plan.json" --signed "$RUNNER_TEMP/signed/signed.json" --out site
-          python3 -I -c 'import json; d = json.load(open("site/packages.json"))
+          python3 -I scripts/publish.py index --config products.toml --work work \
+            --plan "$RUNNER_TEMP/plan/plan.json" --signed "$RUNNER_TEMP/signed/signed.json" --records records.json
+          python3 -I -c 'import json; d = json.load(open("records.json"))
           print("| Package | Version |\n|---|---|")
-          for p in d["packages"]: print("| %s | %s |" % (p["package"], p["version"]))' >> "$GITHUB_STEP_SUMMARY"
+          for r in d["records"]: print("| %s | %s |" % (r["package"], r["version"]))' >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: site-unsigned
-          path: site
+          name: records
+          path: records.json
           retention-days: 14
           if-no-files-found: error
 
   sign-index:
-    name: Sign the indexes
+    name: Write and sign the indexes
     needs: index
     runs-on: ubuntu-24.04
     environment: publish
@@ -205,10 +204,11 @@ jobs:
         with:
           persist-credentials: false
 
+      # Outside the checkout, as in sign-rpms: the index job reads packages.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
-          name: site-unsigned
-          path: ${{ runner.temp }}/site-unsigned
+          name: records
+          path: ${{ runner.temp }}/records
 
       - name: The signing key
         env:
@@ -218,12 +218,12 @@ jobs:
 
       - name: Sign
         env:
-          GH_TOKEN: ${{ github.token }}  # read-only: checks what it signs against the releases GitHub holds
+          GH_TOKEN: ${{ github.token }}  # read-only: checks the records against the releases GitHub holds
         run: |
           set -euo pipefail
           slug=$(python3 -I -c 'import tomllib; print(tomllib.load(open("products.toml", "rb"))["site"]["slug"])')
           python3 -I scripts/publish.py sign-index --config products.toml --public-key "keys/$slug.asc" \
-            --site "$RUNNER_TEMP/site-unsigned" --out site --key-fpr "$SIGNING_FPR"
+            --records "$RUNNER_TEMP/records/records.json" --out site --key-fpr "$SIGNING_FPR"
 
       - name: Forget the key
         if: always()

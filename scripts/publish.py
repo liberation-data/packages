@@ -10,17 +10,19 @@ For each release:
 - Downloads its .deb and .rpm (named in products.toml), checks each against the digest GitHub's API gives for it,
   checks the package's own name, version (the tag's) and architecture, and the installed-by-package marker:
   /usr/share/<package>/installed-by-package with manager=apt (deb) or manager=dnf (rpm), package=<package> and a
-  prefix= that the package installs under; and that the .rpm obsoletes no other package. A release that fails a check
-  is skipped with a warning, unless it is the one --require names, which fails the run.
+  prefix= that the package installs under; that the .rpm obsoletes no other package; and its record (below) against
+  sign-index's policy. A release that fails a check is skipped with a warning, unless it is the one --require names,
+  which fails the run.
 - rpm: signs a copy once and attaches it to this repository's release <package>-v<version>. A later run finds it
   there, checks it is signed by the key and is the same package (header and payload digests), and uses it as it is:
   it is never signed again (a new signature would change its bytes).
 - deb: used as it is, from the product's own release. apt checks it against the signed index.
 
-The site:
-  rpm/repodata/...            createrepo_c --baseurl <github>/<owner>/ : each package's location is its signed copy on
-                              this repository's release (xml:base); repomd.xml.asc signs repomd.xml
-  deb/dists/stable/...        apt-ftparchive; InRelease (clearsigned) and Release.gpg sign Release
+The site, every file of it written by sign-index from checked records (records.json, below), never by a package tool:
+  rpm/repodata/...            primary, filelists and other (no files, no changelogs), repomd.xml: each package's
+                              location is its signed copy on this repository's release, xml:base <github>/<owner>/;
+                              repomd.xml.asc signs repomd.xml
+  deb/dists/stable/...        Packages (.gz, .xz) and Release; InRelease (clearsigned) and Release.gpg sign Release
   _redirects                  /deb/pool/<repo>/:tag/:file -> 302 <github>/<owner>/<repo>/releases/download/:tag/:file
                               (Cloudflare Pages), one line per product: the apt Filename: is pool/<repo>/<tag>/<asset>
   _headers, index.html, <slug>.asc, <slug>.repo, <slug>.sources, packages.json   (slug: products.toml [site])
@@ -28,16 +30,15 @@ The site:
 usage: publish.py check      --config products.toml --work DIR --public-key keys/<slug>.asc --plan PLAN
                              [--require PACKAGE=OWNER/REPO@vX.Y.Z]
        publish.py sign-rpms  --config products.toml --work DIR --public-key KEY --key-fpr FPR --plan PLAN --signed SIGNED
-       publish.py index      --config products.toml --work DIR --public-key KEY --key-fpr FPR --plan PLAN --signed SIGNED
-                             --out SITE [--site-url URL (default: [site] url)]
-       publish.py sign-index --config products.toml --public-key KEY --key-fpr FPR --site SITE --out SIGNED
-                             [--site-url URL]
+       publish.py index      --config products.toml --work DIR --plan PLAN --signed SIGNED --records RECORDS
+       publish.py sign-index --config products.toml --public-key KEY --key-fpr FPR --records RECORDS --out SITE
+                             [--site-url URL (default: [site] url)]
        publish.py [all]      the four in turn, for the tests: --config --work --public-key --key-fpr --out [--require]
                              [--site-url]
        Every step takes [--github https://github.com] and [--source github | --source local:DIR].
 The keyed steps (sign-rpms, sign-index; all) need GNUPGHOME to hold the secret key FPR. Tools: gh (github source),
-curl; check: dpkg-deb, rpm, rpm2cpio, cpio, rpmkeys, apt-ftparchive; sign-rpms: rpm, rpmsign, rpmkeys; index:
-createrepo_c, apt-ftparchive; sign-index: gpg.
+curl; check: dpkg-deb, rpm, rpm2cpio, cpio, rpmkeys; sign-rpms: rpm, rpmsign, rpmkeys, gpg; index: dpkg-deb, rpm;
+sign-index: gpg.
 """
 import argparse
 import gzip
@@ -54,9 +55,6 @@ import tarfile
 import tempfile
 import time
 import tomllib
-import xml.etree.ElementTree as ET
-import zlib
-from xml.parsers import expat
 
 TAG = re.compile(r'^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 PACKAGE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
@@ -93,14 +91,6 @@ def sha256(path):
         for block in iter(lambda: f.read(1 << 20), b''):
             h.update(block)
     return h.hexdigest()
-
-
-def link(src, dest):
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    try:
-        os.link(src, dest)
-    except OSError:
-        shutil.copyfile(src, dest)
 
 
 # --- configuration -------------------------------------------------------------------------------------------------
@@ -158,7 +148,8 @@ class GitHubSource:
         data = json.loads(out(['gh', 'api', f'repos/{repo}/releases?per_page=100']))
         return [{'tag': r['tag_name'], 'full': not r['draft'] and not r['prerelease'],
                  'assets': {a['name']: {'url': a['browser_download_url'], 'digest': a.get('digest'),
-                                        'uploaded': a.get('state') == 'uploaded'} for a in r['assets']}}
+                                        'size': a.get('size'), 'uploaded': a.get('state') == 'uploaded'}
+                            for a in r['assets']}}
                 for r in data]
 
     def fetch(self, asset, dest):
@@ -173,7 +164,8 @@ class GitHubSource:
             die(f'reading {repo} release {tag}: {r.stderr.strip()}')
         for a in json.loads(r.stdout)['assets']:
             if a['name'] == name and a.get('state') == 'uploaded':
-                return {'url': a['browser_download_url'], 'digest': a.get('digest'), 'uploaded': True}
+                return {'url': a['browser_download_url'], 'digest': a.get('digest'), 'size': a.get('size'),
+                        'uploaded': True}
         return None
 
     def attach(self, repo, tag, path, title, site_url):
@@ -193,7 +185,7 @@ class LocalSource:
         self.root = root
 
     def _asset(self, path):
-        return {'url': path, 'digest': 'sha256:' + sha256(path), 'uploaded': True}
+        return {'url': path, 'digest': 'sha256:' + sha256(path), 'size': os.path.getsize(path), 'uploaded': True}
 
     def releases(self, repo):
         base = os.path.join(self.root, repo)
@@ -276,7 +268,7 @@ def inspect_deb(path, product, version, label):
         raise Check(f'{label}: version {f.get("Version")!r} is not the tag\'s {version}')
     if f.get('Architecture') not in ('amd64', 'all'):
         raise Check(f'{label}: architecture {f.get("Architecture")!r} is not amd64')
-    # apt-ftparchive copies the whole control file into Packages, which build_apt reads as UTF-8: check it reads now.
+    # deb_record reads the control fields as UTF-8: a control file that isn't is a bad release, found here.
     out(['dpkg-deb', '-f', path])
     marker_path = f'./usr/share/{product["package"]}/installed-by-package'
     marker, paths = None, []
@@ -399,6 +391,7 @@ def select_releases(cfg, product, source, cache, require):
             try:
                 inspect_deb(deb, product, version, f'{label} {product["deb_asset"]}')
                 info = inspect_rpm(rpm, product, version, f'{label} {product["rpm_asset"]}')
+                inspect_record(cfg, product, version, deb, rpm, label)
             except (subprocess.CalledProcessError, tarfile.TarError, UnicodeDecodeError) as e:
                 # A release asset that dpkg-deb or rpm can't read, or whose header strings aren't UTF-8 (out() decodes
                 # them), is a bad release, not a reason to stop publishing every other product. (A failed download
@@ -413,6 +406,16 @@ def select_releases(cfg, product, source, cache, require):
     if required_tag and required_tag not in [c[0] for c in chosen]:
         die(f'{product["repo"]} {required_tag} is not among the {cfg["keep"]} newest publishable releases')
     return chosen
+
+
+def inspect_record(cfg, product, version, deb, rpm, label):
+    """The release's record (the unsigned .rpm's, whose header the signed copy keeps) held to sign-index's policy
+    now, so that a release sign-index would refuse is skipped here rather than failing every product's publish."""
+    try:
+        check_record(cfg, {'package': product['package'], 'repo': product['repo'], 'version': version,
+                           'rpm': rpm_record(rpm), 'deb': deb_record(deb)})
+    except Check as e:
+        raise Check(f'{label}: {e}')
 
 
 def existing_signed(cfg, product, tag, info, source, cache, rpmdb):
@@ -433,48 +436,481 @@ def existing_signed(cfg, product, tag, info, source, cache, rpmdb):
     return {'rtag': rtag, 'name': name, 'sha256': sha256(path)}
 
 
-def apt_packages(products_debs, work):
-    """The apt Packages text for the chosen .deb files, each at pool/<repo name>/<tag>/<asset>."""
-    tree = tempfile.mkdtemp(dir=work, prefix='deb-tree-')
-    os.makedirs(os.path.join(tree, 'pool'))
-    for repo_name, tag, asset, path in products_debs:
-        link(path, os.path.join(tree, 'pool', repo_name, tag, asset))
-    return out(['apt-ftparchive', *WEAK, 'packages', 'pool'], cwd=tree)
+
+# --- records: what the indexes say about each package ---------------------------------------------------------------
+#
+# The index step writes no index. It writes records.json, {"records": [record]}, one record per published release:
+#   {"package", "repo", "version": the tag without v,
+#    "rpm": {"name", "epoch" (int), "version", "release", "arch", "size" (int), "installed_size" (int), "sha256",
+#            "requires", "provides", "obsoletes", "conflicts": ["name [op version]"]},
+#    "deb": {"Package", "Version", "Architecture", "Installed-Size" (int), "Size" (int), "SHA256",
+#            "Pre-Depends", "Depends", "Recommends", "Provides", "Conflicts", "Breaks", "Replaces": [clause]}}
+# read from the signed .rpm with rpm -qp --qf and from the .deb with dpkg-deb -f. sign-index loads it strictly
+# (load_records), holds every value to policy (check_record) and to GitHub (check_served), and writes every index from
+# those values alone (index_files). It parses no index, so no index can mean one thing to it and another to apt, dnf,
+# libsolv or librepo: the only reader of an index is the client.
+
+RECORD_KEYS = {'package': str, 'repo': str, 'version': str, 'rpm': dict, 'deb': dict}
+RPM_KEYS = {'name': str, 'epoch': int, 'version': str, 'release': str, 'arch': str, 'size': int, 'installed_size': int,
+            'sha256': str, 'requires': list, 'provides': list, 'obsoletes': list, 'conflicts': list}
+DEB_KEYS = {'Package': str, 'Version': str, 'Architecture': str, 'Installed-Size': int, 'Size': int, 'SHA256': str,
+            'Pre-Depends': list, 'Depends': list, 'Recommends': list, 'Provides': list, 'Conflicts': list,
+            'Breaks': list, 'Replaces': list}
+RPM_RELATIONS = {'requires': 'REQUIRENEVRS', 'provides': 'PROVIDENEVRS', 'obsoletes': 'OBSOLETENEVRS',
+                 'conflicts': 'CONFLICTNEVRS'}
+RECORDS_MAX = 4 << 20  # records.json's most bytes: a few releases of a few products is kilobytes
+LONGEST = 200          # the longest string a record may hold
+MOST = 200             # the most entries a relation list may hold
 
 
-# Only SHA256: MD5 and SHA1 are weak, and SHA512 is a hash the index step can't check, as GitHub gives a release asset's
-# sha256 alone. apt then checks each .deb against the one hash this repository verified.
-WEAK = ['-o', 'APT::FTPArchive::MD5=false', '-o', 'APT::FTPArchive::SHA1=false', '-o', 'APT::FTPArchive::SHA512=false']
+def rpm_record(path):
+    """The rpm's record, read with rpm -qp --qf. Requires leave out what createrepo_c leaves out of an index: rpmlib()
+    features, which rpm checks itself, and what the package satisfies itself (its own provides and files), since the
+    indexes list no files and only the package's own names as provides."""
+    fields = rpm_query(path, '%{NAME}\\n%{EPOCH}\\n%{VERSION}\\n%{RELEASE}\\n%{ARCH}\\n%{LONGSIZE}\\n').split('\n')
+    if len(fields) != 7 or fields[6]:
+        raise Check(f'{path}: a header field holds a line break')
+    name, epoch, version, release, arch, installed = fields[:6]
+    rel = {k: list(dict.fromkeys(x for x in rpm_query(path, f'[%{{{tag}}}\\n]').splitlines() if x))
+           for k, tag in RPM_RELATIONS.items()}
+    own = {x.split(' ')[0] for x in rel['provides']} | set(
+        out(['rpm', '-qlp', '--nosignature', '--nodigest', path]).splitlines())
+    rel['requires'] = [x for x in rel['requires'] if not x.startswith('rpmlib(') and x.split(' ')[0] not in own]
+    try:
+        epoch, installed = 0 if epoch == '(none)' else int(epoch), int(installed)
+    except ValueError:
+        raise Check(f'{path}: its epoch {epoch[:20]!r} or installed size {installed[:20]!r} is not a number')
+    return {'name': name, 'epoch': epoch, 'version': version, 'release': release, 'arch': arch,
+            'size': os.path.getsize(path), 'installed_size': installed, 'sha256': sha256(path), **rel}
+
+
+def deb_relations(text):
+    """A dependency field as dpkg-deb -f gives it, as its comma-separated clauses, each alternative and version spaced
+    the one way check_record takes them."""
+    clauses = [' | '.join(re.sub(r'\(\s*([<>=]+)\s*([^)\s]*)\s*\)', r'(\1 \2)', a.strip()) for a in c.split('|'))
+               for c in text.split(',')]
+    return [c for c in clauses if c.strip(' |')]
+
+
+def deb_record(path):
+    """The .deb's record, read with dpkg-deb -f, one field at a time; Size and SHA256 are the file's own."""
+    def field(name):
+        return ' '.join(out(['dpkg-deb', '-f', path, name]).split())
+    try:
+        installed = int(field('Installed-Size') or 0)
+    except ValueError:
+        raise Check(f'{path}: its Installed-Size is not a number')
+    return {'Package': field('Package'), 'Version': field('Version'), 'Architecture': field('Architecture'),
+            'Installed-Size': installed, 'Size': os.path.getsize(path), 'SHA256': sha256(path),
+            **{k: deb_relations(field(k)) for k in DEB_KEYS if DEB_KEYS[k] is list}}
+
+
+def load_records(path):
+    """records.json, read strictly: a key twice in one object (which json.load takes as its last, and another reader
+    as its first), a constant such as NaN or a fraction is refused, so the values held to policy are all it says."""
+    def pairs(kv):
+        keys = [k for k, _ in kv]
+        if len(keys) != len(set(keys)):
+            raise Check(f'records.json repeats a key in one object: {sorted(k for k in keys if keys.count(k) > 1)[0]!r}')
+        return dict(kv)
+
+    def refuse(v):
+        raise Check(f'records.json holds {v!r}, which no record holds')
+
+    try:
+        with open(path, 'rb') as f:
+            data = f.read(RECORDS_MAX + 1)
+        if len(data) > RECORDS_MAX:
+            raise Check(f'records.json is more than {RECORDS_MAX} bytes')
+        doc = json.loads(data.decode('utf-8'), object_pairs_hook=pairs, parse_constant=refuse, parse_float=refuse)
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise Check(f'records.json is not JSON: {e}')
+    if not (isinstance(doc, dict) and set(doc) == {'records'} and isinstance(doc['records'], list)):
+        raise Check('records.json is not {"records": [...]}')
+    return doc['records']
+
+
+def shape(d, keys, label):
+    """d has exactly `keys`, each of its type (an int that is no bool, a list of strings), every string plain."""
+    if not isinstance(d, dict):
+        raise Check(f'{label} is not an object')
+    if set(d) != set(keys):
+        extra, missing = sorted(set(d) - set(keys)), sorted(set(keys) - set(d))
+        raise Check(f'{label} has unknown keys {extra}' if extra else f'{label} lacks {missing}')
+    for k, kind in keys.items():
+        v = d[k]
+        if kind is int and not (type(v) is int and 0 <= v < 1 << 53):
+            raise Check(f'{label}: {k} is not a whole number')
+        if kind is list and not (isinstance(v, list) and len(v) <= MOST and all(isinstance(s, str) for s in v)):
+            raise Check(f'{label}: {k} is not a list of strings')
+        if kind is str and not isinstance(v, str):
+            raise Check(f'{label}: {k} is not a string')
+        for s in v if kind is list else [v] if kind is str else []:
+            if len(s) > LONGEST or not PLAIN.fullmatch(s):
+                raise Check(f'{label}: {k} holds {s[:60]!r}, outside the characters an index may carry')
+
+
+# The characters a record's strings may hold: names and versions [A-Za-z0-9._+~:-], dependencies those and ()|,<>=
+# and space, file-path requirements /. No line break and none of &"' (and < only in an operator: RPM_DEP, DEB_ALT).
+PLAIN = re.compile(r'[A-Za-z0-9._+~:/()|,<>= -]*')
+VERSION = re.compile(r'[A-Za-z0-9._+~]+')
+SHA256 = re.compile(r'[0-9a-f]{64}')
+EVR = r'(?:(?P<epoch>\d+):)?(?P<ver>[A-Za-z0-9._+~]+)(?:-(?P<rel>[A-Za-z0-9._+~]+))?'
+RPM_NAME = r'[A-Za-z0-9._+~:-]+(?:\([A-Za-z0-9._+~:-]*\))*'
+RPM_DEP = re.compile(rf'(?P<name>{RPM_NAME}|(?:/[A-Za-z0-9._+~:-]+)+)(?: (?P<op><|<=|=|>=|>) (?P<evr>{EVR}))?')
+# A rich requirement of alternatives only, as electron-builder writes (libXtst or libXtst6): names, no paths, no and,
+# if or with. createrepo_c lists it whole as one entry's name.
+RPM_SIMPLE = rf'{RPM_NAME}(?: (?:<|<=|=|>=|>) (?:\d+:)?[A-Za-z0-9._+~]+(?:-[A-Za-z0-9._+~]+)?)?'
+RPM_RICH = re.compile(rf'\({RPM_SIMPLE}(?: or {RPM_SIMPLE})+\)')
+DEB_ALT = re.compile(r'(?P<name>[a-z0-9][a-z0-9.+-]*)(?P<any>:any)?'
+                     r'(?: \((?P<op><<|<=|=|>=|>>) (?P<ver>(?:\d+:)?[A-Za-z0-9.+~-]+)\))?')
+RPM_ARCHES, DEB_ARCHES = ('x86_64', 'noarch'), ('amd64', 'all')
+RPM_FLAGS = {'<': 'LT', '<=': 'LE', '=': 'EQ', '>=': 'GE', '>': 'GT'}
+
+
+def own_names(package, version):
+    """The names a package may provide: its own, and its line's (fornax4j 0.4.6 is the fornax4j-0.4 line), which
+    another product depends on to take any release of that line."""
+    return {package, f'{package}-{".".join(version.split(".")[:2])}'}
+
+
+def check_record(cfg, x):
+    """One record held to policy, or Check: a listed product's package from its own repo, the release's version, epoch
+    0, an architecture this repository serves, every string plain (shape), no relation that acts on other packages
+    (Obsoletes, Conflicts, Breaks, Replaces), Provides of its own names only, and Requires and Depends on package
+    names, or for rpm on files the distribution provides, never on a path of this repository's products."""
+    shape(x, RECORD_KEYS, 'a record')
+    label = f'{x["package"]} {x["version"]}'
+    p = next((p for p in cfg['products'] if p['package'] == x['package'] and p['repo'] == x['repo']), None)
+    if not p:
+        raise Check(f'{label}: {x["package"]!r} from {x["repo"]!r} is not a product products.toml lists')
+    if not TAG.match('v' + x['version']) or 'v' + x['version'] in p['exclude']:
+        raise Check(f'{label}: not a publishable vX.Y.Z release')
+    check_rpm(cfg, p, x['version'], x['rpm'], label)
+    check_deb(p, x['version'], x['deb'], label)
+
+
+def check_rpm(cfg, p, version, r, label):
+    shape(r, RPM_KEYS, f'{label}: the rpm record')
+    if r['name'] != p['package'] or r['version'] != version:
+        raise Check(f'{label}: the rpm is {r["name"]} {r["version"]}, not the release')
+    if r['epoch'] != 0:
+        raise Check(f'{label}: the rpm has epoch {r["epoch"]}; a package here has none')
+    if r['arch'] not in RPM_ARCHES:
+        raise Check(f'{label}: the rpm\'s arch {r["arch"]!r} is not one of {RPM_ARCHES}')
+    if not (VERSION.fullmatch(r['release']) and NAME.fullmatch(rpm_file(r))):
+        raise Check(f'{label}: the rpm\'s release {r["release"]!r} does not make a usable file name')
+    if r['size'] < 1 or not SHA256.fullmatch(r['sha256']):
+        raise Check(f'{label}: the rpm\'s size or sha256 is not a file\'s')
+    for k in ('obsoletes', 'conflicts'):
+        if r[k]:
+            raise Check(f'{label}: the rpm {k.capitalize()} {r[k][0]!r}; a package here {k[:-1]}s nothing')
+    for d in r['requires']:
+        m = RPM_DEP.fullmatch(d)
+        if not (m or RPM_RICH.fullmatch(d)):
+            raise Check(f'{label}: the rpm Requires {d!r}, which is not "name [op version]" or "(a or b)" of those')
+        if m and m['name'].startswith('/') and products_path(cfg, m['name']):
+            raise Check(f'{label}: the rpm Requires {d!r}, a path of this repository\'s products: name the package')
+    names = own_names(p['package'], version)
+    for d in r['provides']:
+        m = RPM_DEP.fullmatch(d)
+        ok = m and m['name'] in names | {f'{n}({ISA[r["arch"]]})' for n in names if r['arch'] in ISA}
+        if not (ok and (not m['op'] or (m['op'] == '=' and m['epoch'] in (None, '0') and m['ver'] == version
+                                        and m['rel'] in (None, r['release'])))):
+            raise Check(f'{label}: the rpm Provides {d!r}; a package here provides only {sorted(names)}, at its version')
+
+
+ISA = {'x86_64': 'x86-64'}  # rpm's arch-qualified provide, name(x86-64), which rpm adds itself
+
+
+def products_path(cfg, path):
+    """Whether a required path is, or may be, one this repository's products install: anything in /opt (where they
+    install), a folder or file named for one of them, or a path with . or .. in it. The indexes list no files, so such
+    a requirement could only be met by a package from elsewhere: a dependency between products names the package."""
+    parts = path.split('/')[1:]
+    return (parts[0] == 'opt' or any(c in ('.', '..') for c in parts)
+            or any(c.lower().startswith(p['package']) for c in parts for p in cfg['products']))
+
+
+def check_deb(p, version, d, label):
+    shape(d, DEB_KEYS, f'{label}: the deb record')
+    v = d['Version']
+    if d['Package'] != p['package'] or not (v == version or (v.startswith(version + '-')
+                                                             and VERSION.fullmatch(v[len(version) + 1:]))):
+        raise Check(f'{label}: the deb is {d["Package"]} {v}, not the release (and a package here has no epoch)')
+    if d['Architecture'] not in DEB_ARCHES:
+        raise Check(f'{label}: the deb\'s architecture {d["Architecture"]!r} is not one of {DEB_ARCHES}')
+    if d['Size'] < 1 or not SHA256.fullmatch(d['SHA256']):
+        raise Check(f'{label}: the deb\'s size or SHA256 is not a file\'s')
+    for k in ('Conflicts', 'Breaks', 'Replaces'):
+        if d[k]:
+            raise Check(f'{label}: the deb {k} {d[k][0]!r}; a package here names no other package so')
+    for k in ('Pre-Depends', 'Depends', 'Recommends'):
+        for c in d[k]:
+            if not all(DEB_ALT.fullmatch(a) for a in c.split(' | ')):
+                raise Check(f'{label}: the deb {k} {c!r}, which is not package names, each "name [(op version)]"')
+    names = own_names(p['package'], version)
+    for c in d['Provides']:
+        m = DEB_ALT.fullmatch(c)
+        if not (m and m['name'] in names and not m['any'] and m['op'] in (None, '=') and m['ver'] in (None, v)):
+            raise Check(f'{label}: the deb Provides {c!r}; a package here provides only {sorted(names)}, at its version')
+
+
+def check_records(cfg, records):
+    """Every record to policy, each release once, at most `keep` releases a product: [record] or Check."""
+    seen = set()
+    for x in records:
+        check_record(cfg, x)
+        if (x['package'], x['version']) in seen:
+            raise Check(f'{x["package"]} {x["version"]} is listed twice')
+        seen.add((x['package'], x['version']))
+    for p in cfg['products']:
+        n = sum(1 for x in records if x['package'] == p['package'])
+        if n > cfg['keep']:
+            raise Check(f'{p["package"]}: {n} versions listed, more than keep = {cfg["keep"]}')
+    return records
+
+
+def check_served(cfg, records, source):
+    """What the key is about to vouch for, checked with GitHub by the keyed job itself: each record's release is a full
+    release of its product, its .deb is that release's asset and its signed .rpm this repository's asset
+    <package>-v<version>/<file>, by sha256 and size as GitHub gives them."""
+    repo, releases = f'{cfg["owner"]}/{cfg["packages_repo"]}', {}
+    for x in records:
+        p = next(p for p in cfg['products'] if p['package'] == x['package'])
+        tag, d, r = 'v' + x['version'], x['deb'], x['rpm']
+        if p['repo'] not in releases:
+            releases[p['repo']] = {r['tag']: r for r in source.releases(p['repo'])}
+        rel = releases[p['repo']].get(tag)
+        deb = rel and rel['assets'].get(p['deb_asset'])
+        if not (rel and rel['full'] and asset_is(deb, d['SHA256'], d['Size'])):
+            die(f'{p["repo"]} {tag}: not a full release whose {p["deb_asset"]} is the listed one')
+        rtag, name = f'{p["package"]}-{tag}', rpm_file(r)
+        if not asset_is(source.signed_asset(repo, rtag, name), r['sha256'], r['size']):
+            die(f'{repo} {rtag} {name} is not the listed signed rpm')
+
+
+def asset_is(asset, digest, size):
+    return bool(asset and asset.get('uploaded') and asset.get('digest') == 'sha256:' + digest
+                and asset.get('size') == size)
+
+
+# --- writing the indexes -------------------------------------------------------------------------------------------
+#
+# From checked records only. Every value is escaped for where it goes, though the policy's charset leaves nothing to
+# escape. Descriptions are fixed text from products.toml: no free text from a package reaches an index.
+
+def rpm_file(r):
+    return f'{r["name"]}-{r["version"]}-{r["release"]}.{r["arch"]}.rpm'
+
+
+def deb_path(cfg, x):
+    p = next(p for p in cfg['products'] if p['package'] == x['package'])
+    return f'pool/{p["repo"].split("/")[1]}/v{x["version"]}/{p["deb_asset"]}'
+
+
+def rpm_href(cfg, x):
+    return f'{cfg["packages_repo"]}/releases/download/{x["package"]}-v{x["version"]}/{rpm_file(x["rpm"])}'
+
+
+def summary(cfg, x):
+    return f'{x["package"]} {x["version"]} from {cfg["name"]} ({cfg["url"]})'
+
+
+def esc(s):
+    return html.escape(str(s), quote=True)
+
+
+def attrs(pairs):
+    return ' '.join(f'{k}="{esc(v)}"' for k, v in pairs)
+
+
+def rpm_entry(d):
+    """One Requires or Provides entry, as createrepo_c writes it: name, and flags, epoch, ver and rel when versioned; a
+    rich requirement whole, as its name."""
+    m = RPM_DEP.fullmatch(d)
+    pairs = [('name', m['name'] if m else d)]
+    if m and m['op']:
+        pairs += [('flags', RPM_FLAGS[m['op']]), ('epoch', m['epoch'] or '0'), ('ver', m['ver'])]
+        pairs += [('rel', m['rel'])] if m['rel'] else []
+    return f'<rpm:entry {attrs(pairs)}/>'
+
+
+def version_element(r):
+    return f'<version {attrs([("epoch", r["epoch"]), ("ver", r["version"]), ("rel", r["release"])])}/>'
+
+
+def primary_xml(cfg, github, records):
+    """primary.xml: what dnf needs to resolve and fetch each rpm. No files: nothing here provides a path."""
+    def package(x):
+        r = x['rpm']
+        relations = ''.join(f'<rpm:{k}>{"".join(rpm_entry(d) for d in r[k])}</rpm:{k}>'
+                            for k in ('provides', 'requires') if r[k])
+        return (f'<package type="rpm"><name>{esc(r["name"])}</name><arch>{esc(r["arch"])}</arch>{version_element(r)}'
+                f'<checksum type="sha256" pkgid="YES">{esc(r["sha256"])}</checksum>'
+                f'<summary>{esc(summary(cfg, x))}</summary><description>{esc(summary(cfg, x))}</description>'
+                f'<packager/><url>{esc(cfg["url"])}</url><time file="0" build="0"/>'
+                f'<size {attrs([("package", r["size"]), ("installed", r["installed_size"]), ("archive", 0)])}/>'
+                f'<location {attrs([("xml:base", f"{github}/{cfg["owner"]}/"), ("href", rpm_href(cfg, x))])}/>'
+                f'<format>{relations}</format></package>\n')
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<metadata xmlns="http://linux.duke.edu/metadata/common" '
+            f'xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="{len(records)}">\n'
+            + ''.join(package(x) for x in records) + '</metadata>\n').encode()
+
+
+def extension_xml(kind, root, records):
+    """filelists.xml or other.xml: each package by its pkgid, with no files and no changelog."""
+    return (f'<?xml version="1.0" encoding="UTF-8"?>\n<{root} xmlns="http://linux.duke.edu/metadata/{kind}" '
+            f'packages="{len(records)}">\n'
+            + ''.join(f'<package {attrs([("pkgid", x["rpm"]["sha256"]), ("name", x["rpm"]["name"]), ("arch", x["rpm"]["arch"])])}>'
+                      f'{version_element(x["rpm"])}</package>\n' for x in records)
+            + f'</{root}>\n').encode()
+
+
+def repomd_xml(metadata, now):
+    """repomd.xml over the compressed metadata files: {kind: (href, compressed bytes, open bytes)}."""
+    def data(kind, href, gz, raw):
+        return (f'<data type="{kind}"><checksum type="sha256">{hashlib.sha256(gz).hexdigest()}</checksum>'
+                f'<open-checksum type="sha256">{hashlib.sha256(raw).hexdigest()}</open-checksum>'
+                f'<location href="{esc(href)}"/><timestamp>{now}</timestamp><size>{len(gz)}</size>'
+                f'<open-size>{len(raw)}</open-size></data>\n')
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n<repomd xmlns="http://linux.duke.edu/metadata/repo" '
+            f'xmlns:rpm="http://linux.duke.edu/metadata/rpm">\n<revision>{now}</revision>\n'
+            + ''.join(data(k, *v) for k, v in metadata.items()) + '</repomd>\n').encode()
+
+
+def packages_text(cfg, records):
+    """apt's Packages: one stanza a .deb, the relations as the record has them, Maintainer and Description fixed."""
+    def stanza(x):
+        d = x['deb']
+        fields = [('Package', d['Package']), ('Version', d['Version']), ('Architecture', d['Architecture']),
+                  ('Maintainer', cfg['name']), ('Installed-Size', d['Installed-Size'])]
+        fields += [(k, ', '.join(d[k])) for k in ('Pre-Depends', 'Depends', 'Recommends', 'Provides') if d[k]]
+        fields += [('Filename', deb_path(cfg, x)), ('Size', d['Size']), ('SHA256', d['SHA256']),
+                   ('Description', summary(cfg, x))]
+        return ''.join(f'{k}: {v}\n' for k, v in fields)
+    return '\n'.join(stanza(x) for x in records).encode()
+
+
+def index_files(cfg, github, records, now):
+    """Every index file, from checked records: {site path: bytes}, Release (unsigned) among them."""
+    files, metadata = {}, {}
+    for kind, raw in (('primary', primary_xml(cfg, github, records)),
+                      ('filelists', extension_xml('filelists', 'filelists', records)),
+                      ('other', extension_xml('other', 'otherdata', records))):
+        gz = gzip.compress(raw, mtime=0)
+        href = f'repodata/{hashlib.sha256(gz).hexdigest()}-{kind}.xml.gz'
+        files['rpm/' + href] = gz
+        metadata[kind] = (href, gz, raw)
+    files['rpm/repodata/repomd.xml'] = repomd_xml(metadata, now)
+    packages = packages_text(cfg, records)
+    apt = {'main/binary-amd64/Packages': packages, 'main/binary-amd64/Packages.gz': gzip.compress(packages, mtime=0),
+           'main/binary-amd64/Packages.xz': lzma.compress(packages)}
+    files.update({'deb/dists/stable/' + k: v for k, v in apt.items()})
+    hashes = {k: (len(v), hashlib.sha256(v).hexdigest()) for k, v in apt.items()}
+    files['deb/dists/stable/Release'] = release_text(release_fields(cfg), hashes, now).encode()
+    return files
+
+
+def release_fields(cfg):
+    return {'Origin': cfg['name'], 'Label': cfg['name'], 'Suite': 'stable', 'Codename': 'stable',
+            'Architectures': 'amd64', 'Components': 'main', 'Description': f'{cfg["name"]} packages: {cfg["url"]}'}
+
+
+def release_text(fields, hashes, now):
+    """apt's Release: these fields, the date and the SHA256 list of the files sign-index wrote, nothing else."""
+    date = time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime(now))
+    return (''.join(f'{k}: {v}\n' for k, v in {**fields, 'Date': date}.items()) + 'SHA256:\n'
+            + ''.join(f' {d} {n:>16} {p}\n' for p, (n, d) in sorted(hashes.items())))
+
+
+def listing(cfg, github, records):
+    """packages.json's entries: each package's version and its .deb and signed .rpm, by URL and sha256."""
+    return [{'package': x['package'], 'version': x['version'], 'repo': x['repo'],
+             'deb': f'{github}/{x["repo"]}/releases/download/v{x["version"]}/{deb_path(cfg, x).rsplit("/", 1)[1]}',
+             'deb_sha256': x['deb']['SHA256'],
+             'rpm': f'{github}/{cfg["owner"]}/{rpm_href(cfg, x)}', 'rpm_sha256': x['rpm']['sha256']}
+            for x in records]
+
+
+def setup_files(cfg, setup, site_url, github, fpr):
+    """The files that tell clients where and how to fetch, from this checkout's templates: <slug>.repo, <slug>.sources,
+    _headers and _redirects. Nothing signs them for the client: a .repo with gpgcheck=0, or a redirect elsewhere, would
+    undo the signatures, so only sign-index writes them."""
+    files = {'_redirects': '# apt: each package\'s Filename is pool/<repo>/<tag>/<asset>, a 302 to that release asset.\n'
+             + ''.join(f'/deb/pool/{p["repo"].split("/")[1]}/:tag/:file {github}/{cfg["owner"]}/'
+                       f'{p["repo"].split("/")[1]}/releases/download/:tag/:file 302\n' for p in cfg['products'])}
+    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
+    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
+    for template, name in (('repo.in', cfg['slug'] + '.repo'), ('sources.in', cfg['slug'] + '.sources'),
+                           ('_headers.in', '_headers')):
+        with open(os.path.join(setup, template)) as f:
+            files[name] = fill(f.read(), values)
+    return files
+
+
+def front_page(cfg, setup, site_url, fpr, entries):
+    """index.html, the install instructions people copy, with packages.json's entries."""
+    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
+    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
+    rows = ''.join(f'<tr><td><code>{html.escape(x["package"])}</code></td><td>{html.escape(x["version"])}</td></tr>\n'
+                   for x in entries) or '<tr><td colspan="2">None yet.</td></tr>\n'
+    with open(os.path.join(setup, 'index.html.in')) as f:
+        names = [p['package'] for p in cfg['products']]
+        others = (f'<p>For the others, install {", ".join(f"<code>{html.escape(n)}</code>" for n in names[1:])} '
+                  'instead, or as well.</p>') if len(names) > 1 else ''
+        return fill(f.read(), {**values, 'NAME': html.escape(cfg['name']), 'SITE_URL_HTML': html.escape(site_url),
+                               'PACKAGES': rows, 'EXAMPLE': html.escape(names[0] if names else 'PACKAGE'),
+                               'OTHERS': others, 'KEEP': str(cfg['keep'])})
+
+
+def site_files(cfg, records, setup, site_url, github, fpr, public_key, now):
+    """The whole site but its signatures, from checked records and this checkout: {path: bytes}."""
+    files = {n: t.encode() for n, t in setup_files(cfg, setup, site_url, github, fpr).items()}
+    with open(public_key, 'rb') as f:
+        files[cfg['slug'] + '.asc'] = f.read()
+    entries = listing(cfg, github, records)
+    files['packages.json'] = json.dumps({'fingerprint': fpr, 'packages': entries}, indent=1).encode()
+    files['index.html'] = front_page(cfg, setup, site_url, fpr, entries).encode()
+    files.update(index_files(cfg, github, records, now))
+    return files
+
+
+def fill(template, values):
+    for k, v in values.items():
+        template = template.replace('@' + k + '@', v)
+    left = re.findall(r'@[A-Z_]+@', template)
+    if left:
+        die(f'unfilled placeholders: {left}')
+    return template
 
 
 # --- the four steps --------------------------------------------------------------------------------------------------
 #
-# check       no key. Reads every release, downloads and checks the packages with dpkg-deb, rpm, cpio and
-#             apt-ftparchive, and writes the plan: which releases to publish, their digests, the apt Packages text.
+# check       no key. Reads every release, downloads and checks the packages with dpkg-deb, rpm and cpio (and holds
+#             each package's record to sign-index's policy, so a release that would fail it is skipped, not fatal),
+#             and writes the plan: which releases to publish, and their digests.
 # sign-rpms   the key. Signs each planned .rpm not yet signed, after checking with GitHub that its bytes are the
 #             release asset the plan names; attaches it here. Runs no package tool but rpmsign, rpmkeys and rpm -qp
 #             (the header digests).
-# index       no key. Checks the plan against GitHub again (full releases of listed products, assets' digests, each
-#             apt stanza, which apt-ftparchive must give again from the .deb files), downloads the signed .rpm files
-#             and writes the unsigned site.
-# sign-index  the key. Checks Release's hashes are the site's files, that the setup files, _redirects, the front page,
-#             packages.json and the key are what this checkout's templates give, and that the site holds nothing else
-#             at any depth but the index files by name, and with GitHub that the packages the indexes name are full
-#             releases' assets (check_served); then signs a fresh copy of only what it checked (assemble).
+# index       no key. Checks the plan against GitHub again (full releases of listed products, assets' digests),
+#             downloads the .deb and signed .rpm files by digest and writes records.json, read with dpkg-deb -f and
+#             rpm -qp --qf. It writes no index.
+# sign-index  the key. Loads records.json strictly, holds each record to policy and checks it with GitHub
+#             (check_served), then writes every index and the rest of the site itself, from those values only, in an
+#             empty folder, and signs it. It parses no index.
 
 def check_step(cfg, source, require, work, cache, public_key):
     rpmdb = tempfile.mkdtemp(dir=work, prefix='rpmdb-')
     run(['rpmkeys', '--dbpath', rpmdb, '--import', public_key])
-    releases, debs = [], []
+    releases = []
     for p in cfg['products']:
-        repo_name = p['repo'].split('/')[1]
         for tag, deb, rpm, info in select_releases(cfg, p, source, cache, require):
             releases.append({'package': p['package'], 'repo': p['repo'], 'tag': tag,
                              'deb_sha256': sha256(deb), 'rpm_sha256': sha256(rpm),
                              'rpm_file': info['file'], 'rpm_identity': info['identity'],
                              'signed': existing_signed(cfg, p, tag, info, source, cache, rpmdb)})
-            debs.append((repo_name, tag, p['deb_asset'], deb))
-    return {'releases': releases, 'packages': apt_packages(debs, work)}
+    return {'releases': releases}
 
 
 def product_of(cfg, release):
@@ -488,7 +924,7 @@ def planned(cfg, plan, source):
     """The plan's releases, each checked against products.toml and GitHub: a full, not excluded vX.Y.Z release of a
     listed product, at most `keep` per product, whose assets' digests are the plan's. Returns [(product, release,
     release's assets)]. Trusts nothing the check step wrote but which of these releases passed its checks."""
-    if not isinstance(plan, dict) or not isinstance(plan.get('releases'), list) or not isinstance(plan.get('packages'), str):
+    if not isinstance(plan, dict) or not isinstance(plan.get('releases'), list):
         die('the plan is not a check step\'s output')
     by_repo, result, seen = {}, [], set()
     for r in plan['releases']:
@@ -547,129 +983,15 @@ def sign_rpms_step(cfg, plan, source, work, cache, public_key, fpr):
     return signed
 
 
-APT_FIELDS = {k.lower(): k for k in ('Package', 'Version', 'Architecture', 'Filename', 'Size', 'SHA256', 'MD5sum', 'SHA1',
-                                     'SHA512')}
-
-
-def split_stanzas(text):
-    return [s for s in re.split(r'\n\n+', text.strip('\n')) if s] if text.strip() else []
-
-
-def check_packages(text, expected):
-    """apt-ftparchive's Packages text from the check step, against what each planned .deb must be: its stanza names
-    that package, its version, pool/<repo>/<tag>/<asset> and the release asset's sha256. Every stanza is one planned
-    .deb and every planned .deb has one stanza. expected: {Filename: (package, version, sha256)}."""
-    stanzas = split_stanzas(text)
-    if len(stanzas) != len(expected):
-        die(f'the plan\'s Packages has {len(stanzas)} stanzas for {len(expected)} packages')
-    seen = set()
-    for s in stanzas:
-        fields = {}
-        for line in s.split('\n'):
-            if line[:1] in (' ', '\t'):
-                continue
-            # apt reads a field's name without case or the blanks before its colon, and a repeated one as its last:
-            # 'sha256 :' after 'SHA256:' would be the hash apt checks.
-            k, sep, v = line.partition(':')
-            k = k.strip().lower()
-            if not sep or k in fields:
-                die(f'the plan\'s Packages has a line {line[:80]!r} that isn\'t one field')
-            fields[k] = v.strip()
-        fields = {APT_FIELDS.get(k, k): v for k, v in fields.items()}
-        fn = fields.get('Filename')
-        if fn not in expected or fn in seen:
-            die(f'the plan\'s Packages names {fn!r}, which is not a planned .deb')
-        seen.add(fn)
-        package, version, digest = expected[fn]
-        v = fields.get('Version', '')
-        if (fields.get('Package') != package or not (v == version or v.startswith(version + '-'))
-                or fields.get('SHA256') != digest or fields.get('Architecture') not in ('amd64', 'all')
-                or not re.fullmatch(r'[1-9]\d*', fields.get('Size', ''))):
-            die(f'the plan\'s Packages stanza for {fn} is not that package')
-        for k in ('MD5sum', 'SHA1', 'SHA512'):
-            if k in fields:
-                die(f'the plan\'s Packages stanza for {fn} carries {k}, which this repository never writes')
-
-
-def build_dnf(cfg, rpms, site, work, github):
-    tree = tempfile.mkdtemp(dir=work, prefix='rpm-tree-')
-    for rtag, name, path in rpms:
-        link(path, os.path.join(tree, cfg['packages_repo'], 'releases', 'download', rtag, name))
-    outdir = os.path.join(site, 'rpm')
-    os.makedirs(outdir)
-    run(['createrepo_c', '--quiet', '--no-database', '--general-compress-type', 'gz',
-         '--baseurl', f'{github}/{cfg["owner"]}/', '--outputdir', outdir, tree])
-
-
-def build_apt(cfg, packages, site):
-    dist = os.path.join(site, 'deb', 'dists', 'stable')
-    bindir = os.path.join(dist, 'main', 'binary-amd64')
-    os.makedirs(bindir)
-    data = packages.encode()
-    with open(os.path.join(bindir, 'Packages'), 'wb') as f:
-        f.write(data)
-    with open(os.path.join(bindir, 'Packages.gz'), 'wb') as f:
-        f.write(gzip.compress(data, mtime=0))
-    with open(os.path.join(bindir, 'Packages.xz'), 'wb') as f:
-        f.write(lzma.compress(data))
-    opts = [x for k, v in release_fields(cfg).items() for x in ('-o', f'APT::FTPArchive::Release::{k}={v}')]
-    release = out(['apt-ftparchive', *WEAK, *opts, 'release', '.'], cwd=dist)
-    with open(os.path.join(dist, 'Release'), 'w') as f:
-        f.write(release)
-
-
-def release_fields(cfg):
-    return {'Origin': cfg['name'], 'Label': cfg['name'], 'Suite': 'stable', 'Codename': 'stable',
-            'Architectures': 'amd64', 'Components': 'main', 'Description': f'{cfg["name"]} packages: {cfg["url"]}'}
-
-
-def release_text(fields, hashes):
-    """The Release sign-index signs: these fields, today's date and the SHA256 list it checked, nothing else. Not the
-    index step's Release, whose other fields apt also obeys (Acquire-By-Hash, Signed-By, Valid-Until, a future Date)."""
-    date = time.strftime('%a, %d %b %Y %H:%M:%S +0000', time.gmtime())
-    return (''.join(f'{k}: {v}\n' for k, v in {**fields, 'Date': date}.items()) + 'SHA256:\n'
-            + ''.join(f' {d} {n:>16} {p}\n' for p, (n, d) in sorted(hashes.items())))
-
-
-def setup_files(cfg, setup, site_url, github, fpr):
-    """The files that tell clients where and how to fetch, from this checkout's templates: <slug>.repo, <slug>.sources,
-    _headers and _redirects. sign-index makes them again and signs nothing unless the site's are these, as nothing
-    signs them for the client: a .repo with gpgcheck=0, or a redirect elsewhere, would undo the signatures."""
-    files = {'_redirects': '# apt: each package\'s Filename is pool/<repo>/<tag>/<asset>, a 302 to that release asset.\n'
-             + ''.join(f'/deb/pool/{p["repo"].split("/")[1]}/:tag/:file {github}/{cfg["owner"]}/'
-                       f'{p["repo"].split("/")[1]}/releases/download/:tag/:file 302\n' for p in cfg['products'])}
-    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
-    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
-    for template, name in (('repo.in', cfg['slug'] + '.repo'), ('sources.in', cfg['slug'] + '.sources'),
-                           ('_headers.in', '_headers')):
-        with open(os.path.join(setup, template)) as f:
-            files[name] = fill(f.read(), values)
-    return files
-
-
-def front_page(cfg, setup, site_url, fpr, listing):
-    """index.html, the install instructions people copy. sign-index makes it again from packages.json's listing."""
-    pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
-    values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
-    rows = ''.join(f'<tr><td><code>{html.escape(x["package"])}</code></td><td>{html.escape(x["version"])}</td></tr>\n'
-                   for x in listing) or '<tr><td colspan="2">None yet.</td></tr>\n'
-    with open(os.path.join(setup, 'index.html.in')) as f:
-        names = [p['package'] for p in cfg['products']]
-        others = (f'<p>For the others, install {", ".join(f"<code>{html.escape(n)}</code>" for n in names[1:])} '
-                  'instead, or as well.</p>') if len(names) > 1 else ''
-        return fill(f.read(), {**values, 'NAME': html.escape(cfg['name']), 'SITE_URL_HTML': html.escape(site_url),
-                               'PACKAGES': rows, 'EXAMPLE': html.escape(names[0] if names else 'PACKAGE'),
-                               'OTHERS': others, 'KEEP': str(cfg['keep'])})
-
-
-def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, setup, public_key, fpr):
+def index_step(cfg, plan, signed, source, cache):
+    """records.json's content: a record for each planned release, from its .deb and its signed .rpm."""
     by_key = {}
     for s in signed:
         if not isinstance(s, dict):
             die('the signed list is not a sign-rpms step\'s output')
         by_key[(s.get('package'), s.get('tag'))] = s
     repo = f'{cfg["owner"]}/{cfg["packages_repo"]}'
-    rpms, debs, listing, expected = [], [], [], {}
+    records = []
     for p, r, assets in planned(cfg, plan, source):
         tag = r['tag']
         s = r.get('signed') or by_key.get((p['package'], tag))
@@ -681,208 +1003,38 @@ def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, s
         if not asset or asset.get('digest') != 'sha256:' + s['sha256']:
             die(f'{repo} {rtag} {name} is not the signed rpm the signing step made')
         try:
-            path = download(source, asset, cache, f'{repo} {rtag} {name}')
+            rpm = download(source, asset, cache, f'{repo} {rtag} {name}')
             deb = download(source, assets[p['deb_asset']], cache, f'{p["repo"]} {tag} {p["deb_asset"]}')
-        except Check as e:
-            die(str(e))
-        rpms.append((rtag, name, path))
-        repo_name = p['repo'].split('/')[1]
-        debs.append((repo_name, tag, p['deb_asset'], deb))
-        expected[f'pool/{repo_name}/{tag}/{p["deb_asset"]}'] = (p['package'], tag[1:], r['deb_sha256'])
-        listing.append({'package': p['package'], 'version': tag[1:], 'repo': p['repo'],
-                        'deb': f'{github}/{p["repo"]}/releases/download/{tag}/{p["deb_asset"]}',
-                        'deb_sha256': r['deb_sha256'],
-                        'rpm': f'{github}/{repo}/releases/download/{rtag}/{name}', 'rpm_sha256': s['sha256']})
-    check_packages(plan['packages'], expected)
-    # Every field of every stanza, not just those above (Depends, Conflicts, Provides...): the .deb files GitHub vouches
-    # for must give the plan's Packages. (Order aside: apt-ftparchive lists the pool as the file system does.)
-    if sorted(split_stanzas(apt_packages(debs, work))) != sorted(split_stanzas(plan['packages'])):
-        die('the plan\'s Packages is not what the release .deb files give')
-
-    build_dnf(cfg, rpms, site, work, github)
-    build_apt(cfg, plan['packages'], site)
-    for name, text in setup_files(cfg, setup, site_url, github, fpr).items():
-        with open(os.path.join(site, name), 'w') as f:
-            f.write(text)
-    with open(os.path.join(site, 'index.html'), 'w') as f:
-        f.write(front_page(cfg, setup, site_url, fpr, listing))
-    shutil.copyfile(public_key, os.path.join(site, cfg['slug'] + '.asc'))
-    with open(os.path.join(site, 'packages.json'), 'w') as f:
-        json.dump({'fingerprint': fpr, 'packages': listing}, f, indent=1)
-    note(f'Built {site}: ' + (', '.join(f'{x["package"]} {x["version"]}' for x in listing) or 'no packages yet'))
+            records.append({'package': p['package'], 'repo': p['repo'], 'version': tag[1:],
+                            'rpm': rpm_record(rpm), 'deb': deb_record(deb)})
+        except (Check, subprocess.CalledProcessError, UnicodeDecodeError) as e:
+            die(f'{p["package"]} {tag}: {e}')
+    note('Records: ' + (', '.join(f'{x["package"]} {x["version"]}' for x in records) or 'no packages yet'))
+    return {'records': records}
 
 
-def release_hashes(release_text):
-    """Release's SHA256 list: {path: (size, sha256)}."""
-    hashes, inside = {}, False
-    for line in release_text.split('\n'):
-        if line.startswith('SHA256:'):
-            inside = True
-            continue
-        if inside and line.startswith(' '):
-            digest, size, path = line.split()
-            if path in hashes:
-                die(f'Release lists {path} twice: not signing')
-            hashes[path] = (int(size), digest)
-        else:
-            inside = False
-    return hashes
-
-
-# Every file the index step writes below the top level, by name: Cloudflare Pages serves whatever else the site holds
-# (a phishing page, a 404.html, a _worker.js folder), so sign-index refuses anything that isn't one of these.
-INDEX_DIRS = {'rpm', 'rpm/repodata', 'deb', 'deb/dists', 'deb/dists/stable', 'deb/dists/stable/main',
-              'deb/dists/stable/main/binary-amd64'}
-INDEX_FILE = re.compile(r'rpm/repodata/(repomd\.xml|[0-9a-f]{64}-(primary|filelists|other)\.xml\.gz)'
-                        r'|deb/dists/stable/(Release|main/binary-amd64/Packages(\.gz|\.xz)?)')
-REPOMD_NS = ('{http://linux.duke.edu/metadata/repo}', '{http://linux.duke.edu/metadata/rpm}')
-PRIMARY_NS = ('http://linux.duke.edu/metadata/common', 'http://linux.duke.edu/metadata/rpm')
-
-
-def unexpected_entries(site, expected_files):
-    """Every path in the site that the index step doesn't write, symbolic links included: [relative path]."""
-    extra = []
-    for d, dirs, files in os.walk(site):
-        for n in dirs + files:
-            rel = os.path.relpath(os.path.join(d, n), site).replace(os.sep, '/')
-            if os.path.islink(os.path.join(d, n)):
-                extra.append(rel)
-            elif n in dirs:
-                if rel not in INDEX_DIRS:
-                    extra.append(rel)
-            elif rel not in expected_files and not INDEX_FILE.fullmatch(rel):
-                extra.append(rel)
-    return sorted(extra)
-
-
-# repomd.xml's elements, each under the one createrepo_c writes it in. dnf's librepo reads element names as written (no
-# namespace processing), and a repeated one as its last.
-REPOMD_TREE = {'repomd': {'revision', 'data'},
-               'data': {'checksum', 'open-checksum', 'location', 'timestamp', 'size', 'open-size'}}
-
-
-def check_repomd(path):
-    """repomd.xml is served as XML, which a browser renders: only repomd elements, and no doctype, stylesheet or
-    other markup that could make it a page (XHTML elements in it would run as one). Read as librepo reads it: element
-    names as written, so only createrepo_c's, each where it writes it and once in its <data>, and no namespace declared
-    below the root, so ElementTree, which processes namespaces and takes a repeated element's first, reads the same."""
-    with open(path, 'rb') as f:
-        data = f.read()
-    head, sep, body = data.partition(b'?>')
-    if not (data.startswith(b'<?xml ') and sep) or re.search(rb'<[!?]', body):
-        die(f'{path} is not createrepo_c\'s repomd.xml: not signing')
-    parser, stack = expat.ParserCreate(), []
-
-    def start(name, attrs):
-        if stack:
-            ok = (name in REPOMD_TREE.get(stack[-1][0], ()) and name not in stack[-1][1]
-                  and not any(k == 'xmlns' or k.startswith('xmlns:') for k in attrs))
-            if stack[-1][0] == 'data':
-                stack[-1][1].add(name)
-        else:
-            ok = (name == 'repomd' and attrs.get('xmlns') == REPOMD_NS[0][1:-1]
-                  and attrs.get('xmlns:rpm', REPOMD_NS[1][1:-1]) == REPOMD_NS[1][1:-1])
-        if not ok:
-            die(f'{path} holds elements that aren\'t repomd\'s, or one twice: not signing')
-        stack.append((name, set()))
-
-    parser.StartElementHandler, parser.EndElementHandler = start, lambda name: stack.pop()
+def sign_index_step(cfg, records_path, source, out, github, site_url, setup, public_key, fpr):
+    """Checks records.json (load_records, check_records, check_served), writes the whole site from it in the empty
+    folder `out`, and signs repomd.xml and Release there."""
+    empty_dir(out)
     try:
-        parser.Parse(data, True)
-    except expat.ExpatError as e:
-        die(f'{path} is not XML: {e}')
-
-
-def assemble(site, out, expected_files, hashes, fields):
-    """The site to sign and deploy, built afresh in `out` from what sign-index has checked, never the index step's
-    folder as it is: the files it made itself (expected_files, packages.json among them), repomd.xml and the metadata
-    files it lists by sha256, and a Release of its own (release_text: `fields`) listing the files the index step's
-    Release lists by sha256, which it copies. Nothing else the index step wrote can reach the site."""
-    def put(rel, data):
-        dest = os.path.join(out, rel)
+        records = check_records(cfg, load_records(records_path))
+    except Check as e:
+        die(f'{e}: not signing')
+    check_served(cfg, records, source)
+    for name, data in site_files(cfg, records, setup, site_url, github, fpr, public_key, int(time.time())).items():
+        dest = os.path.join(out, name)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         with open(dest, 'wb') as f:
             f.write(data)
-
-    def read(rel):
-        with open(os.path.join(site, rel), 'rb') as f:
-            return f.read()
-
-    for name, data in expected_files.items():
-        put(name, data)
-    repomd = read('rpm/repodata/repomd.xml')
-    root = ET.fromstring(repomd)
-    ns = REPOMD_NS[0]
-    for data in root.findall(ns + 'data'):
-        loc, cks = data.find(ns + 'location'), data.find(ns + 'checksum')
-        href = loc.get('href') if loc is not None else None
-        if (cks is None or cks.get('type') != 'sha256'
-                or not (isinstance(href, str) and INDEX_FILE.fullmatch('rpm/' + href) and href != 'repodata/repomd.xml')):
-            die(f'repomd.xml lists {href!r}, which is not a metadata file this repository writes')
-        body = read('rpm/' + href)
-        if hashlib.sha256(body).hexdigest() != (cks.text or '').strip():
-            die(f'repomd.xml\'s sha256 for {href} is not the file\'s')
-        put('rpm/' + href, body)
-    put('rpm/repodata/repomd.xml', repomd)
-    put('deb/dists/stable/Release', release_text(fields, hashes).encode())
-    for path in hashes:
-        put('deb/dists/stable/' + path, read('deb/dists/stable/' + path))
-
-
-def sign_index_step(site, out, fpr, expected_files, fields):
-    """Checks the index step's site and signs a copy of it in `out` (assemble). expected_files: {name: bytes} the site
-    must hold exactly, made from this checkout (expected_site_files). The site may hold nothing else but the index
-    files (INDEX_FILE): a site that does is refused outright rather than quietly trimmed."""
-    repomd = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
-    dist = os.path.join(site, 'deb', 'dists', 'stable')
-    for f in ('InRelease', 'Release.gpg'):
-        if os.path.lexists(os.path.join(dist, f)):
-            die(f'{dist}/{f} already exists: the site is signed already')
-    if os.path.lexists(repomd + '.asc'):
-        die(f'{repomd}.asc already exists: the site is signed already')
-    extra = unexpected_entries(site, expected_files)
-    if extra:
-        die(f'the site holds {extra}, which the index step doesn\'t write: not signing')
-    for name, want in expected_files.items():
-        path = os.path.join(site, name)
-        if not os.path.isfile(path) or os.path.islink(path):
-            die(f'{name} is missing from the site')
-        with open(path, 'rb') as f:
-            if f.read() != want:
-                die(f'{name} is not what this repository\'s templates give: not signing')
-    release = os.path.join(dist, 'Release')
-    for f in (repomd, release):
-        if not os.path.isfile(f) or os.path.islink(f):
-            die(f'{f} is missing: not an index step\'s site')
-    check_repomd(repomd)
-    with open(release) as f:
-        hashes = release_hashes(f.read())
-    files = sorted(os.path.relpath(os.path.join(d, n), dist) for d, _, ns in os.walk(dist) for n in ns
-                   if os.path.join(d, n) != release)
-    if sorted(hashes) != files:
-        die(f'Release lists {sorted(hashes)}, but the site has {files}')
-    for path, (size, digest) in hashes.items():
-        full = os.path.join(dist, path)
-        if os.path.islink(full) or os.path.getsize(full) != size or sha256(full) != digest:
-            die(f'Release\'s hash for {path} is not the file\'s')
-    empty_dir(out)
-    assemble(site, out, expected_files, hashes, fields)
     repomd = os.path.join(out, 'rpm', 'repodata', 'repomd.xml')
     dist = os.path.join(out, 'deb', 'dists', 'stable')
     release = os.path.join(dist, 'Release')
     gpg(fpr, '--armor', '--detach-sign', '--output', repomd + '.asc', repomd)
     gpg(fpr, '--clearsign', '--output', os.path.join(dist, 'InRelease'), release)
     gpg(fpr, '--armor', '--detach-sign', '--output', os.path.join(dist, 'Release.gpg'), release)
-    note(f'Signed {repomd} and {release}')
-
-
-def fill(template, values):
-    for k, v in values.items():
-        template = template.replace('@' + k + '@', v)
-    left = re.findall(r'@[A-Z_]+@', template)
-    if left:
-        die(f'unfilled placeholders: {left}')
-    return template
+    note(f'Signed {repomd} and {release}: ' + (', '.join(f'{x["package"]} {x["version"]}' for x in records)
+                                               or 'no packages yet'))
 
 
 # --- the command line ----------------------------------------------------------------------------------------------
@@ -940,284 +1092,55 @@ def main():
     ap.add_argument('--github', default='https://github.com')
     if step in ('check', 'all'):
         ap.add_argument('--require', default='')
-    ap.add_argument('--public-key', required=True)
-    if step in ('sign-rpms', 'index', 'sign-index', 'all'):
+    if step != 'index':
+        ap.add_argument('--public-key', required=True)
+    if step in ('sign-rpms', 'sign-index', 'all'):
         ap.add_argument('--key-fpr', required=True)
     if step in ('check', 'sign-rpms', 'index'):
         ap.add_argument('--plan', required=True, help='the plan file (check writes it; the others read it)')
     if step in ('sign-rpms', 'index'):
         ap.add_argument('--signed', required=True, help='the signed list (sign-rpms writes it; index reads it)')
-    if step in ('index', 'all'):
-        ap.add_argument('--out', required=True, help='the site folder the step writes')
-    if step == 'sign-index':
-        ap.add_argument('--site', required=True, help='the index step\'s site, checked and never changed')
-        ap.add_argument('--out', required=True, help='an empty folder: the signed site, built from what was checked')
-    if step in ('index', 'sign-index', 'all'):
+    if step in ('index', 'sign-index'):
+        ap.add_argument('--records', required=True, help='records.json (index writes it; sign-index reads it)')
+    if step in ('sign-index', 'all'):
+        ap.add_argument('--out', required=True, help='an empty folder: the signed site')
         ap.add_argument('--site-url', default='')
         ap.add_argument('--setup', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup'))
     a = ap.parse_args(argv)
 
     cfg = load_config(a.config)
-    if step == 'sign-index':
-        fpr = checked_key(a.public_key, a.key_fpr, True)
-        site_url = a.site_url or cfg['url']
-        if not URL.match(site_url) or not URL.match(a.github):
-            die(f'{site_url} and {a.github}: must be https://host[:port], no path')
-        if a.source != 'github' and not a.source.startswith('local:'):
-            die('--source must be github or local:DIR')
-        source = LocalSource(a.source[6:]) if a.source.startswith('local:') else GitHubSource()
-        files = expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, a.site)
-        check_served(cfg, a.site, source, a.github, json.loads(files['packages.json'])['packages'])
-        sign_index_step(a.site, a.out, fpr, files, release_fields(cfg))
-        return
     if not URL.match(a.github):
         die(f'{a.github}: must be https://host[:port], no path')
     if a.source != 'github' and not a.source.startswith('local:'):
         die('--source must be github or local:DIR')
     source = LocalSource(a.source[6:]) if a.source.startswith('local:') else GitHubSource()
+    site_url = getattr(a, 'site_url', '') or cfg['url']
+    if not URL.match(site_url):
+        die(f'{site_url}: must be https://host[:port], no path')
+    if step == 'sign-index':
+        fpr = checked_key(a.public_key, a.key_fpr, True)
+        sign_index_step(cfg, a.records, source, a.out, a.github, site_url, a.setup, a.public_key, fpr)
+        return
     os.makedirs(a.work, exist_ok=True)
     work = tempfile.mkdtemp(dir=a.work, prefix=f'{step}-')
     cache = os.path.join(a.work, 'cache')
     os.makedirs(cache, exist_ok=True)
-    fpr = checked_key(a.public_key, a.key_fpr, step in ('sign-rpms', 'all')) if step != 'check' else None
-    site_url = getattr(a, 'site_url', '') or cfg['url']
-    if not URL.match(site_url):
-        die(f'{site_url}: must be https://host[:port], no path')
+    fpr = checked_key(a.public_key, a.key_fpr, True) if step in ('sign-rpms', 'all') else None
 
     if step == 'check':
         write_json(a.plan, check_step(cfg, source, parse_require(a.require, cfg, a.config), work, cache, a.public_key))
     elif step == 'sign-rpms':
         write_json(a.signed, sign_rpms_step(cfg, read_json(a.plan), source, work, cache, a.public_key, fpr))
     elif step == 'index':
-        empty_dir(a.out)
-        index_step(cfg, read_json(a.plan), read_json(a.signed), source, work, cache, a.out, a.github, site_url,
-                   a.setup, a.public_key, fpr)
+        write_json(a.records, index_step(cfg, read_json(a.plan), read_json(a.signed), source, cache))
     else:
         empty_dir(a.out)
         plan = check_step(cfg, source, parse_require(a.require, cfg, a.config), work, cache, a.public_key)
         plan = json.loads(json.dumps(plan))
         signed = sign_rpms_step(cfg, plan, source, work, cache, a.public_key, fpr)
-        unsigned = tempfile.mkdtemp(dir=work, prefix='unsigned-site-')
-        index_step(cfg, plan, signed, source, work, cache, unsigned, a.github, site_url, a.setup, a.public_key, fpr)
-        files = expected_site_files(cfg, a.setup, site_url, a.github, fpr, a.public_key, unsigned)
-        check_served(cfg, unsigned, source, a.github, json.loads(files['packages.json'])['packages'])
-        sign_index_step(unsigned, a.out, fpr, files, release_fields(cfg))
-
-
-LISTING_KEYS = ('package', 'version', 'repo', 'deb', 'deb_sha256', 'rpm', 'rpm_sha256')
-
-
-def check_served(cfg, site, source, github, listing):
-    """What the key is about to vouch for, checked against GitHub by the keyed job itself rather than taken from the
-    unprivileged steps: every listed package is a full, not excluded release of a listed product (at most `keep` each),
-    its .deb and signed .rpm are the assets GitHub holds by digest, and the apt and dnf indexes name exactly those
-    packages and digests. listing: packages.json's entries, already shaped by listing_entry_ok."""
-    repo = f'{cfg["owner"]}/{cfg["packages_repo"]}'
-    by_package, expected_debs, expected_rpms, releases = {}, {}, {}, {}
-    for x in listing:
-        p = next(p for p in cfg['products'] if p['package'] == x['package'])
-        tag = 'v' + x['version']
-        by_package.setdefault(p['package'], set()).add(tag)
-        if p['repo'] not in releases:
-            releases[p['repo']] = {r['tag']: r for r in source.releases(p['repo'])}
-        r = releases[p['repo']].get(tag)
-        deb = r and r['assets'].get(p['deb_asset'])
-        if not (r and r['full'] and tag not in p['exclude'] and deb and deb.get('uploaded')
-                and deb.get('digest') == 'sha256:' + x['deb_sha256']):
-            die(f'{p["repo"]} {tag}: not a full release whose {p["deb_asset"]} is the listed one')
-        rtag, name = f'{p["package"]}-{tag}', x['rpm'].rsplit('/', 1)[1]
-        rpm = source.signed_asset(repo, rtag, name)
-        if not (rpm and rpm.get('digest') == 'sha256:' + x['rpm_sha256']):
-            die(f'{repo} {rtag} {name} is not the listed signed rpm')
-        repo_name = p['repo'].split('/')[1]
-        expected_debs[f'pool/{repo_name}/{tag}/{p["deb_asset"]}'] = (p['package'], x['version'], x['deb_sha256'])
-        expected_rpms[x['rpm_sha256']] = (p['package'], x['version'],
-                                          f'{cfg["packages_repo"]}/releases/download/{rtag}/{name}')
-    for package, tags in by_package.items():
-        if len(tags) > cfg['keep']:
-            die(f'{package}: {len(tags)} versions listed, more than keep = {cfg["keep"]}')
-    if len(expected_debs) != len(listing) or len(expected_rpms) != len(listing):
-        die('packages.json lists a package twice')
-    # apt fetches Packages.xz (or .gz) when Release lists it, so each must be Packages itself, not other stanzas.
-    binary = os.path.join(site, 'deb', 'dists', 'stable', 'main', 'binary-amd64')
-    with open(os.path.join(binary, 'Packages'), 'rb') as f:
-        packages = f.read()
-    for ext, opener in (('.gz', gzip.open), ('.xz', lzma.open)):
-        if os.path.lexists(os.path.join(binary, 'Packages' + ext)):
-            if decompressed(opener, os.path.join(binary, 'Packages' + ext), 'Packages' + ext) != packages:
-                die(f'Packages{ext} is not Packages: not signing')
-    check_packages(packages.decode(), expected_debs)
-    check_primary(site, expected_rpms, f'{github}/{cfg["owner"]}/')
-
-
-INDEX_MAX = 64 << 20  # the most a compressed index file may expand to: more is a bomb, not three releases a product
-
-
-def decompressed(opener, path, label):
-    """A compressed index file's bytes, read at most INDEX_MAX of them: a bomb fails the run, not the job's memory."""
-    try:
-        with opener(path) as f:
-            data = f.read(INDEX_MAX + 1)
-    except (OSError, EOFError, zlib.error, lzma.LZMAError) as e:
-        die(f'{label} does not decompress: {e}')
-    if len(data) > INDEX_MAX:
-        die(f'{label} expands to more than {INDEX_MAX} bytes: not signing')
-    return data
-
-
-PRIMARY_FIELDS = ('name', 'arch', 'version', 'checksum', 'location')
-
-
-def primary_packages(data):
-    """primary.xml's packages as dnf's libsolv reads them, element names as written (no namespace processing):
-    [{field: [(attributes, text)]}] for each <package> child of <metadata>, each field a direct child of that package
-    and nowhere else in it, with no element inside.
-    Only the root may declare a namespace, and only createrepo_c's, so a name means the same to an XML reader that
-    does process them; a doctype (entities) or any other child of <metadata> is refused."""
-    parser = expat.ParserCreate()
-    packages, stack = [], []
-
-    def start(name, attrs):
-        if stack and any(k == 'xmlns' or k.startswith('xmlns:') for k in attrs):
-            die('primary.xml declares a namespace below its root: not signing')
-        if not stack and not (name == 'metadata' and attrs.get('xmlns') == PRIMARY_NS[0]
-                              and attrs.get('xmlns:rpm', PRIMARY_NS[1]) == PRIMARY_NS[1]):
-            die('primary.xml\'s root is not createrepo_c\'s <metadata>: not signing')
-        if len(stack) == 1:
-            # libsolv takes a package with a pkgid as more about an earlier package, not a package of its own.
-            if name != 'package' or set(attrs) - {'type'}:
-                die(f'primary.xml holds a <{name[:40]}> beside its packages: not signing')
-            packages.append({})
-        elif len(stack) == 2 and name in PRIMARY_FIELDS:
-            packages[-1].setdefault(name, []).append((attrs, []))
-        elif len(stack) > 2 and (name in PRIMARY_FIELDS or stack[2] in PRIMARY_FIELDS):
-            # libsolv reads a field inside <format> too, and drops a field's text at an element inside it.
-            die(f'primary.xml has a <{name[:40]}> inside a package\'s <{stack[2][:40]}>: not signing')
-        stack.append(name)
-
-    def text(t):
-        if len(stack) == 3 and stack[2] in PRIMARY_FIELDS:
-            packages[-1][stack[2]][-1][1].append(t)
-
-    def doctype(*_):
-        die('primary.xml has a doctype: not signing')
-
-    parser.StartElementHandler, parser.EndElementHandler = start, lambda name: stack.pop()
-    parser.CharacterDataHandler, parser.StartDoctypeDeclHandler = text, doctype
-    try:
-        parser.Parse(data, True)
-    except expat.ExpatError as e:
-        die(f'primary.xml is not XML: {e}')
-    return [{k: [(a, ''.join(t)) for a, t in v] for k, v in pkg.items()} for pkg in packages]
-
-
-def check_primary(site, expected, base):
-    """The dnf index names exactly the expected rpms: expected {sha256: (package, version, href)}, each served from
-    base. repomd.xml lists createrepo_c's three metadata files and nothing dnf might take instead (a primary_zck, say),
-    and filelists and other say nothing more about them than their files and changes (check_extension)."""
-    ns = REPOMD_NS[0]
-    path = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
-    check_repomd(path)
-    hrefs = {}
-    for d in ET.parse(path).getroot().findall(ns + 'data'):
-        loc = d.find(ns + 'location')
-        href, kind = loc.get('href') if loc is not None else None, d.get('type')
-        # Only href: dnf's librepo fetches a file from a location's xml:base, which this site's checks never read.
-        if (kind not in ('primary', 'filelists', 'other') or kind in hrefs or loc is None or set(loc.attrib) != {'href'}
-                or not re.fullmatch(rf'repodata/[0-9a-f]{{64}}-{kind}\.xml\.gz', href or '')):
-            die(f'repomd.xml lists {kind!r} at {href!r}: not createrepo_c\'s primary, filelists and other')
-        hrefs[kind] = href
-    if len(hrefs) != 3:
-        die('repomd.xml does not list primary, filelists and other')
-    primary = decompressed(gzip.open, os.path.join(site, 'rpm', hrefs['primary']), 'the primary metadata')
-    seen = set()
-    for pkg in primary_packages(primary):
-        if any(len(pkg.get(k, [])) != 1 for k in PRIMARY_FIELDS):
-            die('the dnf index lists a package without exactly one name, arch, version, checksum and location')
-        (_, name), (_, arch), (ver, _), (cks, digest), (loc, _) = (pkg[k][0] for k in PRIMARY_FIELDS)
-        want = expected.get(digest) if cks.get('type') == 'sha256' else None
-        # The whole version dnf compares, epoch and release too (epoch="9" would rank it above every later release), and
-        # the architecture: the signed rpm's file name is <name>-<version>-<release>.<arch>.rpm.
-        nevra = f'{want[0]}-{ver.get("ver")}-{ver.get("rel")}.{arch}.rpm' if want else None
-        if (not want or digest in seen or name != want[0] or ver.get('ver') != want[1] or ver.get('epoch') != '0'
-                or want[2].rsplit('/', 1)[1] != nevra or loc.get('href') != want[2]
-                or loc.get('xml:base') != base):
-            die(f'the dnf index lists a package that is not a listed signed rpm: {name[:80]!r}')
-        seen.add(digest)
-    if seen != set(expected):
-        die('the dnf index leaves out a listed signed rpm')
-    for kind, (root, children) in EXTENSIONS.items():
-        check_extension(decompressed(gzip.open, os.path.join(site, 'rpm', hrefs[kind]), f'the {kind} metadata'),
-                        kind, root, children, seen)
-
-
-# filelists and other: dnf reads each with libsolv's primary parser, as more about the packages primary lists. A
-# <package> without a pkgid there is a package of its own, and a name, arch, checksum or location in one replaces the
-# primary's, so each may hold only what createrepo_c writes: {kind: (root, the package's elements)}.
-EXTENSIONS = {'filelists': ('filelists', {'version', 'file'}), 'other': ('otherdata', {'version', 'changelog'})}
-
-
-def check_extension(data, kind, root, children, digests):
-    """filelists.xml or other.xml read as libsolv reads it: element names as written, the root createrepo_c writes,
-    each <package> naming a listed rpm by pkgid, and holding only `children`, with no element inside one."""
-    parser, stack = expat.ParserCreate(), []
-
-    def start(name, attrs):
-        if stack and any(k == 'xmlns' or k.startswith('xmlns:') for k in attrs):
-            ok = False
-        elif not stack:
-            ok = name == root and attrs.get('xmlns') == f'http://linux.duke.edu/metadata/{kind}'
-        elif len(stack) == 1:
-            ok = name == 'package' and attrs.get('pkgid') in digests and not set(attrs) - {'pkgid', 'name', 'arch'}
-        else:
-            ok = len(stack) == 2 and name in children
-        if not ok:
-            die(f'the {kind} metadata holds a <{name[:40]}> that isn\'t createrepo_c\'s: not signing')
-        stack.append(name)
-
-    def doctype(*_):
-        die(f'the {kind} metadata has a doctype: not signing')
-
-    parser.StartElementHandler, parser.EndElementHandler = start, lambda name: stack.pop()
-    parser.StartDoctypeDeclHandler = doctype
-    try:
-        parser.Parse(data, True)
-    except expat.ExpatError as e:
-        die(f'the {kind} metadata is not XML: {e}')
-
-
-def listing_entry_ok(cfg, github, x):
-    """One packages.json entry as index_step writes it: a listed product, a vX.Y.Z version, its release's .deb URL and
-    a signed .rpm URL on this repository's release <package>-v<version>, and sha256 digests."""
-    if not (isinstance(x, dict) and tuple(x) == LISTING_KEYS and all(isinstance(v, str) for v in x.values())):
-        return False
-    p = next((p for p in cfg['products'] if p['package'] == x['package']), None)
-    tag = 'v' + x['version']
-    rpm_base = f'{github}/{cfg["owner"]}/{cfg["packages_repo"]}/releases/download/{x["package"]}-{tag}/'
-    return bool(p and TAG.fullmatch(tag) and x['repo'] == p['repo']
-                and x['deb'] == f'{github}/{p["repo"]}/releases/download/{tag}/{p["deb_asset"]}'
-                and x['rpm'].startswith(rpm_base) and NAME.fullmatch(x['rpm'][len(rpm_base):])
-                and all(re.fullmatch(r'[0-9a-f]{64}', x[k]) for k in ('deb_sha256', 'rpm_sha256')))
-
-
-def expected_site_files(cfg, setup, site_url, github, fpr, public_key, site):
-    """The top-level files the site must hold byte for byte: the setup files, the key, packages.json written again from
-    the site's own (each entry as index_step writes it, the key's fingerprint, nothing else), and the front page made
-    from that listing (whose package and version it shows only escaped). Written again, so the served packages.json is
-    the listing sign-index read, not other bytes (a duplicate key, say) that another reader takes differently."""
-    files = {n: t.encode() for n, t in setup_files(cfg, setup, site_url, github, fpr).items()}
-    with open(public_key, 'rb') as f:
-        files[cfg['slug'] + '.asc'] = f.read()
-    try:
-        doc = read_json(os.path.join(site, 'packages.json'))
-    except (OSError, ValueError) as e:
-        die(f'{site}/packages.json is not an index step\'s listing: {e}')
-    if not (isinstance(doc, dict) and tuple(doc) == ('fingerprint', 'packages') and doc['fingerprint'] == fpr
-            and isinstance(doc['packages'], list) and all(listing_entry_ok(cfg, github, x) for x in doc['packages'])):
-        die(f'{site}/packages.json is not an index step\'s listing')
-    files['packages.json'] = json.dumps(doc, indent=1).encode()
-    files['index.html'] = front_page(cfg, setup, site_url, fpr, doc['packages']).encode()
-    return files
+        records = os.path.join(work, 'records.json')
+        write_json(records, index_step(cfg, plan, signed, source, cache))
+        sign_index_step(cfg, records, source, a.out, a.github, site_url, a.setup, a.public_key, fpr)
 
 
 if __name__ == '__main__':

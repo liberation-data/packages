@@ -2,5 +2,5 @@
 FROM docker.io/library/ubuntu:24.04
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      python3 gnupg gpgv curl ca-certificates rpm rpm2cpio cpio createrepo-c apt-utils dpkg-dev \
+      python3 gnupg gpgv curl ca-certificates rpm rpm2cpio cpio dpkg-dev \
  && apt-get clean

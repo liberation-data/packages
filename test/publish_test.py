@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/publish.py's checks that need no packaging tools: the digest check on every download, the
 installed-by-package marker, the rpm header checks, which releases a run picks (and when a dispatched one fails it),
-finding an already signed rpm on GitHub (a stub gh), and products.toml's checks. (test/e2e.sh drives the rest with real packages.)
+finding an already signed rpm on GitHub (a stub gh), products.toml's checks, and where publish.yml's jobs put
+the artifacts they download. (test/e2e.sh drives the rest with real packages.)
 
   python3 -I test/publish_test.py
 """
@@ -282,6 +283,21 @@ class LoadConfig(unittest.TestCase):
                 (self.good.replace('https://packages.example.com', 'https://p.example.com/x'), 'site.url')):
             with self.subTest(why=why):
                 assert_dies(self, why, self.load, text)
+
+
+class Workflow(unittest.TestCase):
+    """publish.yml: an artifact a job downloads lands in a folder of its own, never over the checkout, so an artifact
+    from a job that reads packages can't replace the scripts a keyed job runs."""
+
+    def test_downloads_have_their_own_folder(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.github', 'workflows', 'publish.yml')
+        with open(path) as f:
+            steps = f.read().split('\n      - ')
+        downloads = [s for s in steps if s.startswith('uses: actions/download-artifact@')]
+        self.assertEqual(len(downloads), 5)
+        for s in downloads:
+            with self.subTest(step=s.split('name: ', 1)[1].split('\n', 1)[0]):
+                self.assertRegex(s, r'\n          path: (site|\$\{\{ runner\.temp \}\}/[a-z]+)\n')
 
 
 if __name__ == '__main__':

@@ -102,9 +102,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # Outside the checkout: the check job reads packages, and a check job taken over could put any file in its
+      # artifact, scripts/import-key.sh included, which would land over this job's own copy.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: plan
+          path: ${{ runner.temp }}/plan
 
       - name: Tools
         run: |
@@ -125,7 +128,7 @@ jobs:
           slug=$(python3 -I -c 'import tomllib; print(tomllib.load(open("products.toml", "rb"))["site"]["slug"])')
           mkdir -p work
           python3 -I scripts/publish.py sign-rpms --config products.toml --work work --public-key "keys/$slug.asc" \
-            --key-fpr "$SIGNING_FPR" --plan plan.json --signed signed.json
+            --key-fpr "$SIGNING_FPR" --plan "$RUNNER_TEMP/plan/plan.json" --signed signed.json
 
       - name: Forget the key
         if: always()
@@ -148,13 +151,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # Outside the checkout, as in sign-rpms.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: plan
+          path: ${{ runner.temp }}/plan
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: signed
+          path: ${{ runner.temp }}/signed
 
       - name: Tools
         run: |
@@ -171,7 +177,7 @@ jobs:
           slug=$(python3 -I -c 'import tomllib; print(tomllib.load(open("products.toml", "rb"))["site"]["slug"])')
           mkdir -p work
           python3 -I scripts/publish.py index --config products.toml --work work --public-key "keys/$slug.asc" \
-            --key-fpr "$SIGNING_FPR" --plan plan.json --signed signed.json --out site
+            --key-fpr "$SIGNING_FPR" --plan "$RUNNER_TEMP/plan/plan.json" --signed "$RUNNER_TEMP/signed/signed.json" --out site
           python3 -I -c 'import json; d = json.load(open("site/packages.json"))
           print("| Package | Version |\n|---|---|")
           for p in d["packages"]: print("| %s | %s |" % (p["package"], p["version"]))' >> "$GITHUB_STEP_SUMMARY"
@@ -254,7 +260,24 @@ jobs:
           python3 -I -c 'import tomllib; s = tomllib.load(open("products.toml", "rb"))["site"]
           print("SITE_URL=" + s["url"]); print("PUBLIC_KEY=keys/" + s["slug"] + ".asc")' >> "$GITHUB_ENV"
 
-      # A preview first: the branch alias preview.<project>.pages.dev serves it, and nobody's dnf or apt reads it.
+      # The live deployment now, to roll back to if the new one doesn't check out (empty the first time), and the
+      # project's pages.dev name, which is not always <project>.pages.dev (Cloudflare adds a suffix when that is taken).
+      - name: The live deployment
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          project=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT")
+          id=$(jq -r '.result.canonical_deployment.id // empty' <<< "$project")
+          subdomain=$(jq -r '.result.subdomain // empty' <<< "$project")
+          [ -z "$id" ] || [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo "::error::unexpected deployment id"; exit 1; }
+          [[ "$subdomain" =~ ^[a-z0-9-]+\.pages\.dev$ ]] || { echo "::error::unexpected pages.dev name"; exit 1; }
+          echo "PREVIOUS_DEPLOYMENT=$id" >> "$GITHUB_ENV"
+          echo "PAGES_SUBDOMAIN=$subdomain" >> "$GITHUB_ENV"
+          echo "Live now: ${id:-none}"
+
+      # A preview first: the branch alias preview.<project's pages.dev name> serves it, and nobody's dnf or apt reads it.
       - name: Deploy a preview
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -264,21 +287,8 @@ jobs:
 
       - name: Check the preview
         run: |
-          python3 -I scripts/verify-site.py --site-url "https://preview.$PAGES_PROJECT.pages.dev" \
+          python3 -I scripts/verify-site.py --site-url "https://preview.$PAGES_SUBDOMAIN" \
             --public-key "$PUBLIC_KEY" --expect site --wait 300
-
-      # The live deployment now, to roll back to if the new one doesn't check out (empty the first time).
-      - name: The live deployment
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          set -euo pipefail
-          id=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT" \
-            | jq -r '.result.canonical_deployment.id // empty')
-          [ -z "$id" ] || [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo "::error::unexpected deployment id"; exit 1; }
-          echo "PREVIOUS_DEPLOYMENT=$id" >> "$GITHUB_ENV"
-          echo "Live now: ${id:-none}"
 
       - name: Deploy live
         id: golive

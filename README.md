@@ -3,7 +3,8 @@
 Signed dnf and apt repositories at **https://packages.liberation-data.com** for:
 - Fornax4j Studio (`fornax-studio`), which also installs the `fornax` command;
 - Drivine Studio (`drivine-studio`);
-- Liberation Mail (`liberation-mail`).
+- Liberation Mail (`liberation-mail`);
+- Fornax4j (`fornax4j`), the model server the apps' packages depend on, once a release carries its packages.
 
 Add the repository once, and `dnf upgrade` or `apt upgrade` brings each new release.
 
@@ -70,7 +71,8 @@ product, so nothing else is redirected. apt checks every `.deb` against the hash
 **dnf.** Each package's location in `primary.xml` is absolute, through `xml:base`
 (`createrepo_c --baseurl https://github.com/liberation-data/`). It is the copy of the product's `.rpm` signed with
 this repository's key and attached to a release of this repository named `<package>-v<version>`. Signing changes an
-rpm's bytes, which is why there is a copy. dnf checks the signed `repomd.xml`, the checksums it lists, and the rpm's
+rpm's bytes, which is why there is a copy. So this repository must be **public**: dnf downloads those copies without
+signing in, and so does the publish workflow. dnf checks the signed `repomd.xml`, the checksums it lists, and the rpm's
 own signature.
 
 **Publishing.** `.github/workflows/publish.yml` → `scripts/publish.py`. Every run rebuilds the indexes for **every**
@@ -87,8 +89,9 @@ product in [`products.toml`](products.toml):
    site doesn't check out, the run rolls back to the deployment that was live before it, and fails.
 
 **The key never meets a package tool.** Steps 1–3 run in a job with no secrets (`publish.py check`), which writes a
-plan: which releases passed, their digests, and apt's `Packages` text. The keyed jobs trust the plan only for that
-choice:
+plan: which releases passed, their digests, and apt's `Packages` text. Each job downloads an artifact into a folder of
+its own, never over its checkout, so nothing a job puts in one can replace the scripts the next runs. The keyed jobs trust
+the plan only for that choice:
 - `sign-rpms` signs a planned `.rpm` only once GitHub confirms its bytes are that release's asset, and runs no package
   tool but `rpmsign`, `rpmkeys` and `rpm -qp` (for the header digests);
 - `index` (no secrets) checks the plan against GitHub and `products.toml` again (full releases of listed products,
@@ -114,7 +117,7 @@ fails the run.
 **Another brand.** The publishing code takes the brand from `products.toml`: its `[site]` table gives the name, the
 slug (`<slug>.repo`, `<slug>.sources`, `<slug>.asc`, `keys/<slug>.asc`, the dnf repository id) and the address.
 Embabel's repository for Embabel Worlds is this code with its own `products.toml` and its own key; its copy of
-`scripts/new-signing-key.sh` changes the four names at its top (repository, user ID, key file, backup names).
+`scripts/new-signing-key.sh` changes the names at its top (repository, user ID, key file) and the backup files' names.
 
 ## Publishing a release (for each product's release workflow)
 

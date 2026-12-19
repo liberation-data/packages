@@ -662,6 +662,16 @@ class SignIndex(unittest.TestCase):
         self.assertIn(b'gpgcheck=1', files['example.repo'])
         self.assertEqual(files['example.asc'], b'key')
 
+    def test_first_publish_with_nothing_released(self):
+        # No product has a release yet: still a whole site, with empty indexes that Release and repomd.xml list.
+        files = publish.site_files(CFG, publish.check_records(CFG, []), self.setup, CFG['url'], 'https://github.com',
+                                   '0' * 40, self.key, 0)
+        self.assertEqual(files['deb/dists/stable/main/binary-amd64/Packages'], b'')
+        self.assertIn(b' 0 main/binary-amd64/Packages\n', files['deb/dists/stable/Release'])
+        self.assertIn(b'packages="0"', gzip.decompress(next(v for k, v in files.items() if k.endswith('-primary.xml.gz'))))
+        self.assertEqual(json.loads(files['packages.json'])['packages'], [])
+        self.assertIn(b'None yet.', files['index.html'])
+
     def test_refuses_before_writing(self):
         records = os.path.join(self.dir, 'records.json')
         with open(records, 'w') as f:

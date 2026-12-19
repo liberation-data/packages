@@ -18,7 +18,8 @@
 #                            index, and no package tool's output reaches the site but through a checked record.
 #   deploy      Cloudflare   deploys a preview, checks it, deploys it live, checks that, and rolls back if that fails
 # No job restores a cache. The keyed and deploy jobs run in the `publish` environment, which only `main` may use. One
-# run at a time: a run that a newer one replaces while waiting loses nothing, since every run rebuilds every product.
+# run at a time: a run that a newer one replaces while waiting loses no packages, since every run rebuilds every product,
+# but its loud failure: a dispatched release that fails a check then shows only as a warning in the newer run.
 name: Publish
 
 on:

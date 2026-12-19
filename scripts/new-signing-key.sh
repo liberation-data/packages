@@ -19,7 +19,7 @@
 # 4. Pipes the armoured private key straight into
 #      gh secret set PACKAGES_SIGNING_KEY --env publish -R liberation-data/packages
 #    which reads it from stdin: it is never on a command line, in a file outside the temporary GNUPGHOME, or printed.
-#    Sets the REPOSITORY variable PACKAGES_SIGNING_FINGERPRINT (the index job has no environment) to the fingerprint.
+#    Sets the REPOSITORY variable PACKAGES_SIGNING_FINGERPRINT to the fingerprint.
 # 5. Writes the public key to keys/liberation-data.asc (commit it) and prints the fingerprint. Nothing else is printed
 #    about the key.
 #

@@ -615,8 +615,10 @@ def check_rpm(cfg, p, version, r, label):
     for d in r['provides']:
         m = RPM_DEP.fullmatch(d)
         ok = m and m['name'] in names | {f'{n}({ISA[r["arch"]]})' for n in names if r['arch'] in ISA}
-        if not (ok and (not m['op'] or (m['op'] == '=' and m['epoch'] in (None, '0') and m['ver'] == version
-                                        and m['rel'] in (None, r['release'])))):
+        # Versioned: rpm and libsolv let an unversioned provide satisfy any versioned requirement of its name, so an
+        # old release would meet `fornax4j-0.4 >= 0.4.6`. (apt does not, so a .deb's may be unversioned.)
+        if not (ok and m['op'] == '=' and m['epoch'] in (None, '0') and m['ver'] == version
+                and m['rel'] in (None, r['release'])):
             raise Check(f'{label}: the rpm Provides {d!r}; a package here provides only {sorted(names)}, at its version')
 
 

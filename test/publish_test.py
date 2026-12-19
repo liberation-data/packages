@@ -412,7 +412,7 @@ class Policy(unittest.TestCase):
                 self.refused(why, bad)
         self.assertTrue(publish.check_records(CFG, [record(**{'deb.Version': '1.0.0-2', 'deb.Architecture': 'all',
                                                                'deb.Provides': ['app-1.0 (= 1.0.0-2)'],
-                                                               'rpm.arch': 'noarch', 'rpm.provides': ['app']})]))
+                                                               'rpm.arch': 'noarch', 'rpm.provides': ['app = 1.0.0']})]))
 
     def test_relations_that_act_on_other_packages(self):
         for key, why in (('rpm.obsoletes', 'Obsoletes'), ('rpm.conflicts', 'Conflicts'), ('deb.Conflicts', 'Conflicts'),
@@ -424,7 +424,7 @@ class Policy(unittest.TestCase):
         for key, value in (('rpm.provides', ['bash']), ('rpm.provides', ['/usr/bin/app']), ('rpm.provides', ['app = 9.0.0-1']),
                            ('rpm.provides', ['app = 1:1.0.0-1']), ('rpm.provides', ['app = 1.0.0-2']),
                            ('rpm.provides', ['app >= 1.0.0']), ('rpm.provides', ['app-0.4 = 1.0.0-1']),
-                           ('rpm.provides', ['kit']), ('deb.Provides', ['bash']), ('deb.Provides', ['app (= 9.0.0)']),
+                           ('rpm.provides', ['kit']), ('rpm.provides', ['app']), ('rpm.provides', ['app-1.0']), ('deb.Provides', ['bash']), ('deb.Provides', ['app (= 9.0.0)']),
                            ('deb.Provides', ['app-1.0 (>= 1.0.0)']), ('deb.Provides', ['app:any'])):
             with self.subTest(key=key, value=value):
                 self.refused('Provides', record(**{key: value}))

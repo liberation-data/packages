@@ -116,8 +116,8 @@ keyed jobs trust the plan only for that choice:
     `&"'`. The writers escape every value even so;
   - no Obsoletes, Conflicts, Breaks or Replaces: each acts on packages a machine got elsewhere;
   - Provides only the package's own name, its arch-qualified name (`name(x86-64)`, which rpm adds) and its line's name
-    (`fornax4j-0.4` for any `fornax4j 0.4.x`), at the package's own version; so no file path, soname or other
-    package;
+    (`fornax4j-0.4` for any `fornax4j 0.4.x`), at the package's own version (an rpm's always with `= version`:
+    rpm takes an unversioned provide as meeting any version); so no file path, soname or other package;
   - dependencies as below.
 
   No text from a package reaches an index but those values: descriptions and the maintainer are fixed text made from

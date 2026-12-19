@@ -369,10 +369,11 @@ for c in F2 E9; do
   "$rt" exec "${!c}" rpm -e ld-selftest-app ld-selftest > "$work/old-$c.log" 2>&1 || cat "$work/old-$c.log"
   "$rt" cp "$work/old/ld-selftest-old-linux-x86_64.rpm" "${!c}:/root/old.rpm"
   "$rt" exec "${!c}" rpm -i --nosignature /root/old.rpm >> "$work/old-$c.log" 2>&1 || cat "$work/old-$c.log"
+  "$rt" exec "${!c}" bash -c 'rpm -q ld-selftest-old && ! rpm -q ld-selftest' >> "$work/old-$c.log" 2>&1 && pre=0 || pre=$?
   "$rt" exec "${!c}" dnf -y --disablerepo='*' --enablerepo=liberation-data upgrade > "$work/obsolete-$c.log" 2>&1 \
     || tail -20 "$work/obsolete-$c.log"
   check "$c: dnf upgrade replaces the installed former name, ld-selftest-old, with ld-selftest 1.0.1" \
-    '! "$rt" exec "${!c}" rpm -q ld-selftest-old >/dev/null && [ "$("$rt" exec "${!c}" rpm -q --qf "%{VERSION}" ld-selftest)" = 1.0.1 ]'
+    '[ "$pre" = 0 ] && ! "$rt" exec "${!c}" rpm -q ld-selftest-old >/dev/null && [ "$("$rt" exec "${!c}" rpm -q --qf "%{VERSION}" ld-selftest)" = 1.0.1 ]'
 done
 apt_setup "$U2" > "$work/setup-U2.log" 2>&1 || cat "$work/setup-U2.log"
 "$rt" exec "$U2" apt-cache show ld-selftest ld-selftest-app > "$work/apt-U2.txt" 2>&1 || true

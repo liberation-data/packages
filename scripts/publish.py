@@ -755,20 +755,42 @@ def unexpected_entries(site, expected_files):
     return sorted(extra)
 
 
+# repomd.xml's elements, each under the one createrepo_c writes it in. dnf's librepo reads element names as written (no
+# namespace processing), and a repeated one as its last.
+REPOMD_TREE = {'repomd': {'revision', 'data'},
+               'data': {'checksum', 'open-checksum', 'location', 'timestamp', 'size', 'open-size'}}
+
+
 def check_repomd(path):
     """repomd.xml is served as XML, which a browser renders: only repomd elements, and no doctype, stylesheet or
-    other markup that could make it a page (XHTML elements in it would run as one)."""
+    other markup that could make it a page (XHTML elements in it would run as one). Read as librepo reads it: element
+    names as written, so only createrepo_c's, each where it writes it and once in its <data>, and no namespace declared
+    below the root, so ElementTree, which processes namespaces and takes a repeated element's first, reads the same."""
     with open(path, 'rb') as f:
         data = f.read()
     head, sep, body = data.partition(b'?>')
     if not (data.startswith(b'<?xml ') and sep) or re.search(rb'<[!?]', body):
         die(f'{path} is not createrepo_c\'s repomd.xml: not signing')
+    parser, stack = expat.ParserCreate(), []
+
+    def start(name, attrs):
+        if stack:
+            ok = (name in REPOMD_TREE.get(stack[-1][0], ()) and name not in stack[-1][1]
+                  and not any(k == 'xmlns' or k.startswith('xmlns:') for k in attrs))
+            if stack[-1][0] == 'data':
+                stack[-1][1].add(name)
+        else:
+            ok = (name == 'repomd' and attrs.get('xmlns') == REPOMD_NS[0][1:-1]
+                  and attrs.get('xmlns:rpm', REPOMD_NS[1][1:-1]) == REPOMD_NS[1][1:-1])
+        if not ok:
+            die(f'{path} holds elements that aren\'t repomd\'s, or one twice: not signing')
+        stack.append((name, set()))
+
+    parser.StartElementHandler, parser.EndElementHandler = start, lambda name: stack.pop()
     try:
-        root = ET.fromstring(data)
-    except ET.ParseError as e:
+        parser.Parse(data, True)
+    except expat.ExpatError as e:
         die(f'{path} is not XML: {e}')
-    if root.tag != REPOMD_NS[0] + 'repomd' or not all(e.tag.startswith(REPOMD_NS) for e in root.iter()):
-        die(f'{path} holds elements that aren\'t repomd\'s: not signing')
 
 
 def assemble(site, out, expected_files, hashes, fields):
@@ -1048,7 +1070,8 @@ PRIMARY_FIELDS = ('name', 'arch', 'version', 'checksum', 'location')
 
 def primary_packages(data):
     """primary.xml's packages as dnf's libsolv reads them, element names as written (no namespace processing):
-    [{field: [(attributes, text)]}] for each <package> child of <metadata>, each field a direct child of that package.
+    [{field: [(attributes, text)]}] for each <package> child of <metadata>, each field a direct child of that package
+    and nowhere else in it, with no element inside.
     Only the root may declare a namespace, and only createrepo_c's, so a name means the same to an XML reader that
     does process them; a doctype (entities) or any other child of <metadata> is refused."""
     parser = expat.ParserCreate()
@@ -1061,11 +1084,15 @@ def primary_packages(data):
                               and attrs.get('xmlns:rpm', PRIMARY_NS[1]) == PRIMARY_NS[1]):
             die('primary.xml\'s root is not createrepo_c\'s <metadata>: not signing')
         if len(stack) == 1:
-            if name != 'package':
+            # libsolv takes a package with a pkgid as more about an earlier package, not a package of its own.
+            if name != 'package' or set(attrs) - {'type'}:
                 die(f'primary.xml holds a <{name[:40]}> beside its packages: not signing')
             packages.append({})
         elif len(stack) == 2 and name in PRIMARY_FIELDS:
             packages[-1].setdefault(name, []).append((attrs, []))
+        elif len(stack) > 2 and (name in PRIMARY_FIELDS or stack[2] in PRIMARY_FIELDS):
+            # libsolv reads a field inside <format> too, and drops a field's text at an element inside it.
+            die(f'primary.xml has a <{name[:40]}> inside a package\'s <{stack[2][:40]}>: not signing')
         stack.append(name)
 
     def text(t):
@@ -1086,7 +1113,8 @@ def primary_packages(data):
 
 def check_primary(site, expected, base):
     """The dnf index names exactly the expected rpms: expected {sha256: (package, version, href)}, each served from
-    base. repomd.xml lists createrepo_c's three metadata files and nothing dnf might take instead (a primary_zck, say)."""
+    base. repomd.xml lists createrepo_c's three metadata files and nothing dnf might take instead (a primary_zck, say),
+    and filelists and other say nothing more about them than their files and changes (check_extension)."""
     ns = REPOMD_NS[0]
     path = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
     check_repomd(path)
@@ -1118,6 +1146,44 @@ def check_primary(site, expected, base):
         seen.add(digest)
     if seen != set(expected):
         die('the dnf index leaves out a listed signed rpm')
+    for kind, (root, children) in EXTENSIONS.items():
+        check_extension(decompressed(gzip.open, os.path.join(site, 'rpm', hrefs[kind]), f'the {kind} metadata'),
+                        kind, root, children, seen)
+
+
+# filelists and other: dnf reads each with libsolv's primary parser, as more about the packages primary lists. A
+# <package> without a pkgid there is a package of its own, and a name, arch, checksum or location in one replaces the
+# primary's, so each may hold only what createrepo_c writes: {kind: (root, the package's elements)}.
+EXTENSIONS = {'filelists': ('filelists', {'version', 'file'}), 'other': ('otherdata', {'version', 'changelog'})}
+
+
+def check_extension(data, kind, root, children, digests):
+    """filelists.xml or other.xml read as libsolv reads it: element names as written, the root createrepo_c writes,
+    each <package> naming a listed rpm by pkgid, and holding only `children`, with no element inside one."""
+    parser, stack = expat.ParserCreate(), []
+
+    def start(name, attrs):
+        if stack and any(k == 'xmlns' or k.startswith('xmlns:') for k in attrs):
+            ok = False
+        elif not stack:
+            ok = name == root and attrs.get('xmlns') == f'http://linux.duke.edu/metadata/{kind}'
+        elif len(stack) == 1:
+            ok = name == 'package' and attrs.get('pkgid') in digests and not set(attrs) - {'pkgid', 'name', 'arch'}
+        else:
+            ok = len(stack) == 2 and name in children
+        if not ok:
+            die(f'the {kind} metadata holds a <{name[:40]}> that isn\'t createrepo_c\'s: not signing')
+        stack.append(name)
+
+    def doctype(*_):
+        die(f'the {kind} metadata has a doctype: not signing')
+
+    parser.StartElementHandler, parser.EndElementHandler = start, lambda name: stack.pop()
+    parser.StartDoctypeDeclHandler = doctype
+    try:
+        parser.Parse(data, True)
+    except expat.ExpatError as e:
+        die(f'the {kind} metadata is not XML: {e}')
 
 
 def listing_entry_ok(cfg, github, x):

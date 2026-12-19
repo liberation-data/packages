@@ -489,8 +489,18 @@ class CheckServed(unittest.TestCase):
         self.put(b + '.gz', gzip.compress(text.encode()))
         self.put(b + '.xz', lzma.compress((text if xz is None else xz).encode()))
 
-    def put_primary(self, xml, gz=None, kinds=('primary', 'filelists', 'other')):  # kinds: primary first
-        data = [('primary', gz if gz is not None else gzip.compress(xml.encode()))] + [(k, b'') for k in kinds[1:]]
+    extension = ('<?xml version="1.0" encoding="UTF-8"?>\n<{root} xmlns="http://linux.duke.edu/metadata/{kind}" '
+                 'packages="1"><package pkgid="{sha}" name="app" arch="x86_64"><version epoch="0" ver="1.0.0" '
+                 'rel="1"/>{body}</package></{root}>\n')
+
+    def put_primary(self, xml, gz=None, kinds=('primary', 'filelists', 'other'), filelists=None, other=None):
+        # kinds: primary first
+        docs = {'filelists': filelists or self.extension.format(root='filelists', kind='filelists', sha='b' * 64,
+                                                                 body='<file>/opt/app/app</file>'),
+                'other': other or self.extension.format(root='otherdata', kind='other', sha='b' * 64,
+                                                         body='<changelog author="a" date="1">x</changelog>')}
+        data = [('primary', gz if gz is not None else gzip.compress(xml.encode()))] + [
+            (k, gzip.compress(docs.get(k, '').encode())) for k in kinds[1:]]
         hrefs = []
         for kind, body in data:
             href = f'repodata/{hashlib.sha256(body + kind.encode()).hexdigest()}-{kind}.xml.gz'
@@ -571,10 +581,61 @@ class CheckServed(unittest.TestCase):
                 ('not a listed signed rpm', self.primary.format(good.replace('github.com/o/', 'evil.example/'))),
                 ('leaves out a listed signed rpm', self.primary.format('')),
                 ('has a doctype', self.primary.format(good).replace(
-                    '\n<metadata', '\n<!DOCTYPE m [<!ENTITY a "aaaa">]>\n<metadata'))):
+                    '\n<metadata', '\n<!DOCTYPE m [<!ENTITY a "aaaa">]>\n<metadata')),
+                # libsolv reads a field inside <format> as the package's own, last one winning.
+                ('inside a package', self.primary.format(good.replace(
+                    '<format>', '<format><location xml:base="https://evil.example/" href="x.rpm"/>'))),
+                ('inside a package', self.primary.format(good.replace('<format>', '<format><version epoch="9"/>'))),
+                # libsolv drops a field's text at an element inside it: an empty name, or no checksum to verify.
+                ('inside a package', self.primary.format(good.replace('<name>app</name>', '<name>app<x/></name>'))),
+                # A package with a pkgid is, to libsolv, more about the package with that checksum.
+                ('beside its packages', self.primary.format(good + other.replace(
+                    '<package type="rpm">', f'<package type="rpm" pkgid="{"b" * 64}">')))):
             with self.subTest(why=why, xml=xml):
                 self.put_primary(xml)
                 assert_dies(self, why, self.check)
+
+    def test_filelists_or_other_that_dnf_would_read_as_more_than_files_or_changes(self):
+        # dnf reads filelists and other with libsolv's primary parser: a package there without a listed pkgid is one of
+        # its own, and a name, checksum or location there replaces the primary's.
+        for kind, root, body in (('filelists', 'filelists', '<file>/opt/app/app</file>'),
+                                 ('other', 'otherdata', '<changelog author="a" date="1">x</changelog>')):
+            good = self.extension.format(root=root, kind=kind, sha='b' * 64, body=body)
+            for why, xml in (
+                    ("isn't createrepo_c's", good.replace(f' pkgid="{"b" * 64}"', '')),
+                    ("isn't createrepo_c's", good.replace('b' * 64, 'c' * 64)),
+                    ("isn't createrepo_c's", good.replace(body, body + '<location xml:base="https://evil.example/" '
+                                                                       'href="x.rpm"/>')),
+                    ("isn't createrepo_c's", good.replace(body, body + '<name>bash</name>')),
+                    ("isn't createrepo_c's", good.replace(body, '<x>' + body + '</x>')),
+                    ("isn't createrepo_c's", good.replace('<version ', '<version xmlns="urn:x" ')),
+                    ("isn't createrepo_c's", good.replace(f'<package pkgid', '<package type="rpm" pkgid')),
+                    ("isn't createrepo_c's", good.replace(f'</{root}>', '<package><name>bash</name></package>'
+                                                                       f'</{root}>')),
+                    ("isn't createrepo_c's", good.replace(f'metadata/{kind}"', 'metadata/common"')),
+                    ('has a doctype', good.replace(f'\n<{root}', f'\n<!DOCTYPE m [<!ENTITY a "a">]>\n<{root}'))):
+                with self.subTest(kind=kind, xml=xml):
+                    self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)),
+                                     **{kind: xml})
+                    assert_dies(self, why, self.check)
+
+    def test_repomd_that_says_one_thing_to_this_check_and_another_to_dnf(self):
+        # librepo reads element names as written and takes a repeated one's last: a second checksum and location, or
+        # one in another namespace, would have dnf fetch, as primary, a file this check never read as one.
+        self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)))
+        path = os.path.join(self.site, 'rpm/repodata/repomd.xml')
+        with open(path) as f:
+            xml = f.read()
+        second = '<checksum type="sha256">y</checksum><location href="repodata/y-filelists.xml.gz"/>'
+        for text in (xml.replace('</data>', second + '</data>', 1),
+                     xml.replace('</data>', '<location xmlns="http://linux.duke.edu/metadata/rpm" '
+                                            'href="repodata/y-filelists.xml.gz"/></data>', 1),
+                     xml.replace('</data>', '<rpm:location href="repodata/y-filelists.xml.gz"/></data>', 1),
+                     xml.replace('<data ', '<rpm:data ', 1).replace('</data>', '</rpm:data>', 1)):
+            with self.subTest(text=text):
+                with open(path, 'w') as f:
+                    f.write(text)
+                assert_dies(self, "aren't repomd's", self.check)
 
     def test_repomd_location_elsewhere(self):
         self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)))

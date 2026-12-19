@@ -115,8 +115,12 @@ the plan only for that choice:
   assets GitHub holds by digest, and the apt and dnf indexes name exactly those packages and digests: `Packages` and
   each compressed copy apt may fetch instead, which must be `Packages` itself, read as apt reads it (field names in
   any case, each once), and `primary.xml` read as dnf's libsolv reads it (element names as written; no doctype, no
-  namespace declared below the root, one name, arch, version, checksum and location per package, epoch 0 and the
-  signed rpm's release and arch), from a `repomd.xml` listing only `primary`, `filelists` and `other`, each at its own path on the site.
+  namespace declared below the root, one name, arch, version, checksum and location per package and none inside
+  `<format>`, epoch 0 and the signed rpm's release and arch), from a `repomd.xml` listing only `primary`, `filelists`
+  and `other`, each at its own path on the site, read as dnf's librepo reads it (element names as written, each once in
+  its `<data>`). libsolv reads `filelists` and `other` with the same parser as `primary`, so a package in either must
+  be a listed rpm by its `pkgid` and hold only what `createrepo_c` writes there: a name or location in one would
+  replace the primary's.
 - `deploy` publishes only the site `sign-index` built: `sign-index` records a hash over every path and file
   (`scripts/site-hash.sh`), and `deploy` checks the site it downloaded against it before Cloudflare sees it.
 - `_headers` serves everything with `Content-Security-Policy: … sandbox` and no script source, so nothing served under

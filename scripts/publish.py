@@ -4,7 +4,8 @@ signed dnf and apt indexes, the public key and the setup files. The packages the
 
 Every run rebuilds everything from the allowlist (products.toml): for each product, its newest `keep` full releases
 (vX.Y.Z, not drafts or pre-releases, not excluded) whose .deb and .rpm pass the checks below. So a run that a newer
-one cancelled loses no packages (only its failure on a release it was asked to publish), and the indexes never depend on what an earlier run did.
+one cancelled loses no packages (only its failure on a release it was asked to publish), and the indexes never depend
+on what an earlier run did.
 
 For each release:
 - Downloads its .deb and .rpm (named in products.toml), checks each against the digest GitHub's API gives for it,

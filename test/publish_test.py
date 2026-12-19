@@ -668,7 +668,9 @@ class SignIndex(unittest.TestCase):
                                    '0' * 40, self.key, 0)
         self.assertEqual(files['deb/dists/stable/main/binary-amd64/Packages'], b'')
         self.assertIn(b' 0 main/binary-amd64/Packages\n', files['deb/dists/stable/Release'])
-        self.assertIn(b'packages="0"', gzip.decompress(next(v for k, v in files.items() if k.endswith('-primary.xml.gz'))))
+        primary = next(k for k in files if k.endswith('-primary.xml.gz'))
+        self.assertIn(b'packages="0"', gzip.decompress(files[primary]))
+        self.assertIn(f'<location href="{primary[len("rpm/"):]}"/>'.encode(), files['rpm/repodata/repomd.xml'])
         self.assertEqual(json.loads(files['packages.json'])['packages'], [])
         self.assertIn(b'None yet.', files['index.html'])
 

@@ -77,14 +77,17 @@ own signature.
 
 **Publishing.** `.github/workflows/publish.yml` → `scripts/publish.py`. Every run rebuilds the indexes for **every**
 product in [`products.toml`](products.toml):
-1. Find the product's newest three full releases (`vX.Y.Z`, not drafts or pre-releases, not `exclude`d).
+1. Find the product's newest three full releases (`vX.Y.Z` of its `tags`, not drafts or pre-releases, not `exclude`d,
+   its `gate` passed: **Gates**, below).
 2. Download each release's `.deb` and `.rpm` and check them against the digests GitHub gives.
 3. Check each package's name, version and architecture, and the [installed-by-package marker](#installed-by-package-packaged-apps-dont-update-themselves).
    An `.rpm` may not obsolete any other package: dnf would install it in place of that package on every machine with
    this repository, including machines that never installed this product. The one exception is a product's former
    names, which `products.toml` lists for it (`obsoletes`: a rename, such as fornax-studio's from kiln-studio). Where
    the old package is installed, `dnf upgrade` replaces it with the new one; `apt upgrade` installs no new package, so
-   apt removes the old one only when the new one is installed (`apt install fornax-studio`).
+   apt removes the old one only when the new one is installed (`apt install fornax-studio`). Then leave out each
+   release whose dependency on this repository's packages the releases published with it don't meet (**Dependencies**,
+   below).
 4. Sign each new `.rpm` once (a signed copy already attached is checked and reused, never signed again).
 5. Read each package's record (name, version, size, digest, dependencies), check every record, then write the indexes
    from the checked records and sign them.

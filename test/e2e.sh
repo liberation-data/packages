@@ -521,7 +521,9 @@ check "v1.0.2 is skipped for a missing status" \
   'grep -q "selftest-lines v1.0.2: its gate has not passed (downstream/b is missing): not published" "$work/publish-4.log"'
 check "ld-line-2.0: v2.0.1 is published; v2.0.0, which needs ld-line-1.0 >= 1.0.1, is not" \
   '[ "$(versions "$work/site-4/packages.json" ld-line-2.0)" = "2.0.1" ] && grep -q "selftest-lines v2.0.0: it depends on .ld-line-1.0 >= 1.0.1., which no release published with it provides: not published" "$work/publish-4.log"'
-check "neither line looks at the other's releases" '! grep -q "package name .ld-line-" "$work/publish-4.log"'
+# A line reading the other's release would find the wrong package name, or (ld-line-1.0, gated) no statuses on it.
+check "neither line looks at the other's releases" \
+  '! grep -Eq "package name .ld-line-|selftest-lines v2\.0\.[0-9]+: its gate" "$work/publish-4.log"'
 check "_redirects has the lines' repository once" '[ "$(grep -c "^/deb/pool/selftest-lines/:tag/:file " "$work/site-4/_redirects")" = 1 ]'
 check "the signed rpm is attached as ld-line-1.0-v1.0.0" '[ -f "$work/gh/liberation-data/packages/ld-line-1.0-v1.0.0/ld-line-1.0-1.0.0-1.x86_64.rpm" ]'
 publish site-g --require ld-line-1.0=liberation-data/selftest-lines@v1.0.1 > "$work/publish-g.log" 2>&1 && rc=0 || rc=$?

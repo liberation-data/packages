@@ -7,5 +7,10 @@ if [ -n "$(find . ! -type f ! -type d -print -quit)" ]; then
   echo "site-hash.sh: $1 holds something that is neither a file nor a folder" >&2
   exit 1
 fi
+nl=$'\n'
+if [ -n "$(find . -name "*$nl*" -print -quit)" ]; then  # a newline in a name could forge lines of the listing
+  echo "site-hash.sh: $1 holds a name with a newline in it" >&2
+  exit 1
+fi
 { find . -type d -print0 | LC_ALL=C sort -z | xargs -0 -r printf 'd %s\n'
   find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum; } | sha256sum | cut -d' ' -f1

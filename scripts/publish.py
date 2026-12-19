@@ -34,7 +34,7 @@ usage: publish.py check      --config products.toml --work DIR --public-key keys
                              [--site-url URL]
        publish.py [all]      the four in turn, for the tests: --config --work --public-key --key-fpr --out [--require]
                              [--site-url]
-       Every step takes [--github https://github.com]; all but sign-index take [--source github | --source local:DIR].
+       Every step takes [--github https://github.com] and [--source github | --source local:DIR].
 The keyed steps (sign-rpms, sign-index; all) need GNUPGHOME to hold the secret key FPR. Tools: gh (github source),
 curl; check: dpkg-deb, rpm, rpm2cpio, cpio, rpmkeys, apt-ftparchive; sign-rpms: rpm, rpmsign, rpmkeys; index:
 createrepo_c, apt-ftparchive; sign-index: gpg.
@@ -54,6 +54,8 @@ import tarfile
 import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
+import zlib
+from xml.parsers import expat
 
 TAG = re.compile(r'^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$')
 PACKAGE = re.compile(r'^[a-z0-9][a-z0-9-]{0,62}$')
@@ -453,7 +455,8 @@ WEAK = ['-o', 'APT::FTPArchive::MD5=false', '-o', 'APT::FTPArchive::SHA1=false',
 #             and writes the unsigned site.
 # sign-index  the key. Checks Release's hashes are the site's files, that the setup files, _redirects, the front page,
 #             packages.json and the key are what this checkout's templates give, and that the site holds nothing else
-#             at any depth but the index files by name; then signs a fresh copy of only what it checked (assemble).
+#             at any depth but the index files by name, and with GitHub that the packages the indexes name are full
+#             releases' assets (check_served); then signs a fresh copy of only what it checked (assemble).
 
 def check_step(cfg, source, require, work, cache, public_key):
     rpmdb = tempfile.mkdtemp(dir=work, prefix='rpmdb-')
@@ -716,6 +719,7 @@ INDEX_DIRS = {'rpm', 'rpm/repodata', 'deb', 'deb/dists', 'deb/dists/stable', 'de
 INDEX_FILE = re.compile(r'rpm/repodata/(repomd\.xml|[0-9a-f]{64}-(primary|filelists|other)\.xml\.gz)'
                         r'|deb/dists/stable/(Release|main/binary-amd64/Packages(\.gz|\.xz)?)')
 REPOMD_NS = ('{http://linux.duke.edu/metadata/repo}', '{http://linux.duke.edu/metadata/rpm}')
+PRIMARY_NS = ('http://linux.duke.edu/metadata/common', 'http://linux.duke.edu/metadata/rpm')
 
 
 def unexpected_entries(site, expected_files):
@@ -988,35 +992,107 @@ def check_served(cfg, site, source, github, listing):
             die(f'{repo} {rtag} {name} is not the listed signed rpm')
         repo_name = p['repo'].split('/')[1]
         expected_debs[f'pool/{repo_name}/{tag}/{p["deb_asset"]}'] = (p['package'], x['version'], x['deb_sha256'])
-        expected_rpms[x['rpm_sha256']] = (p['package'], f'{cfg["packages_repo"]}/releases/download/{rtag}/{name}')
+        expected_rpms[x['rpm_sha256']] = (p['package'], x['version'],
+                                          f'{cfg["packages_repo"]}/releases/download/{rtag}/{name}')
     for package, tags in by_package.items():
         if len(tags) > cfg['keep']:
             die(f'{package}: {len(tags)} versions listed, more than keep = {cfg["keep"]}')
     if len(expected_debs) != len(listing) or len(expected_rpms) != len(listing):
         die('packages.json lists a package twice')
-    with open(os.path.join(site, 'deb', 'dists', 'stable', 'main', 'binary-amd64', 'Packages')) as f:
-        check_packages(f.read(), expected_debs)
+    # apt fetches Packages.xz (or .gz) when Release lists it, so each must be Packages itself, not other stanzas.
+    binary = os.path.join(site, 'deb', 'dists', 'stable', 'main', 'binary-amd64')
+    with open(os.path.join(binary, 'Packages'), 'rb') as f:
+        packages = f.read()
+    for ext, opener in (('.gz', gzip.open), ('.xz', lzma.open)):
+        if os.path.lexists(os.path.join(binary, 'Packages' + ext)):
+            if decompressed(opener, os.path.join(binary, 'Packages' + ext), 'Packages' + ext) != packages:
+                die(f'Packages{ext} is not Packages: not signing')
+    check_packages(packages.decode(), expected_debs)
     check_primary(site, expected_rpms, f'{github}/{cfg["owner"]}/')
 
 
+INDEX_MAX = 64 << 20  # the most a compressed index file may expand to: more is a bomb, not three releases a product
+
+
+def decompressed(opener, path, label):
+    """A compressed index file's bytes, read at most INDEX_MAX of them: a bomb fails the run, not the job's memory."""
+    try:
+        with opener(path) as f:
+            data = f.read(INDEX_MAX + 1)
+    except (OSError, EOFError, zlib.error, lzma.LZMAError) as e:
+        die(f'{label} does not decompress: {e}')
+    if len(data) > INDEX_MAX:
+        die(f'{label} expands to more than {INDEX_MAX} bytes: not signing')
+    return data
+
+
+PRIMARY_FIELDS = ('name', 'version', 'checksum', 'location')
+
+
+def primary_packages(data):
+    """primary.xml's packages as dnf's libsolv reads them, element names as written (no namespace processing):
+    [{field: [(attributes, text)]}] for each <package> child of <metadata>, each field a direct child of that package.
+    Only the root may declare a namespace, and only createrepo_c's, so a name means the same to an XML reader that
+    does process them; a doctype (entities) or any other child of <metadata> is refused."""
+    parser = expat.ParserCreate()
+    packages, stack = [], []
+
+    def start(name, attrs):
+        if stack and any(k == 'xmlns' or k.startswith('xmlns:') for k in attrs):
+            die('primary.xml declares a namespace below its root: not signing')
+        if not stack and not (name == 'metadata' and attrs.get('xmlns') == PRIMARY_NS[0]
+                              and attrs.get('xmlns:rpm', PRIMARY_NS[1]) == PRIMARY_NS[1]):
+            die('primary.xml\'s root is not createrepo_c\'s <metadata>: not signing')
+        if len(stack) == 1:
+            if name != 'package':
+                die(f'primary.xml holds a <{name[:40]}> beside its packages: not signing')
+            packages.append({})
+        elif len(stack) == 2 and name in PRIMARY_FIELDS:
+            packages[-1].setdefault(name, []).append((attrs, []))
+        stack.append(name)
+
+    def text(t):
+        if len(stack) == 3 and stack[2] in PRIMARY_FIELDS:
+            packages[-1][stack[2]][-1][1].append(t)
+
+    def doctype(*_):
+        die('primary.xml has a doctype: not signing')
+
+    parser.StartElementHandler, parser.EndElementHandler = start, lambda name: stack.pop()
+    parser.CharacterDataHandler, parser.StartDoctypeDeclHandler = text, doctype
+    try:
+        parser.Parse(data, True)
+    except expat.ExpatError as e:
+        die(f'primary.xml is not XML: {e}')
+    return [{k: [(a, ''.join(t)) for a, t in v] for k, v in pkg.items()} for pkg in packages]
+
+
 def check_primary(site, expected, base):
-    """The dnf index names exactly the expected rpms: expected {sha256: (package, href)}, each served from base."""
+    """The dnf index names exactly the expected rpms: expected {sha256: (package, version, href)}, each served from
+    base. repomd.xml lists createrepo_c's three metadata files and nothing dnf might take instead (a primary_zck, say)."""
     ns = REPOMD_NS[0]
-    root = ET.parse(os.path.join(site, 'rpm', 'repodata', 'repomd.xml')).getroot()
-    hrefs = [d.find(ns + 'location').get('href') for d in root.findall(ns + 'data') if d.get('type') == 'primary']
-    if len(hrefs) != 1 or not INDEX_FILE.fullmatch('rpm/' + (hrefs[0] or '')):
-        die('repomd.xml does not list one primary metadata file of its own')
-    with open(os.path.join(site, 'rpm', hrefs[0]), 'rb') as f:
-        primary = ET.fromstring(gzip.decompress(f.read()))
-    common = '{http://linux.duke.edu/metadata/common}'
+    path = os.path.join(site, 'rpm', 'repodata', 'repomd.xml')
+    check_repomd(path)
+    hrefs = {}
+    for d in ET.parse(path).getroot().findall(ns + 'data'):
+        loc = d.find(ns + 'location')
+        href, kind = loc.get('href') if loc is not None else None, d.get('type')
+        if (kind not in ('primary', 'filelists', 'other') or kind in hrefs
+                or not re.fullmatch(rf'repodata/[0-9a-f]{{64}}-{kind}\.xml\.gz', href or '')):
+            die(f'repomd.xml lists {kind!r} at {href!r}: not createrepo_c\'s primary, filelists and other')
+        hrefs[kind] = href
+    if len(hrefs) != 3:
+        die('repomd.xml does not list primary, filelists and other')
+    primary = decompressed(gzip.open, os.path.join(site, 'rpm', hrefs['primary']), 'the primary metadata')
     seen = set()
-    for pkg in primary.findall(common + 'package'):
-        cks, loc = pkg.find(common + 'checksum'), pkg.find(common + 'location')
-        digest = (cks.text or '').strip() if cks is not None and cks.get('type') == 'sha256' else None
-        want = expected.get(digest)
-        if (not want or digest in seen or pkg.findtext(common + 'name') != want[0] or loc is None
-                or loc.get('href') != want[1] or loc.get('{http://www.w3.org/XML/1998/namespace}base', base) != base):
-            die(f'the dnf index lists a package that is not a listed signed rpm: {pkg.findtext(common + "name")!r}')
+    for pkg in primary_packages(primary):
+        if any(len(pkg.get(k, [])) != 1 for k in PRIMARY_FIELDS):
+            die('the dnf index lists a package without exactly one name, version, checksum and location')
+        (_, name), (ver, _), (cks, digest), (loc, _) = (pkg[k][0] for k in PRIMARY_FIELDS)
+        want = expected.get(digest) if cks.get('type') == 'sha256' else None
+        if (not want or digest in seen or name != want[0] or ver.get('ver') != want[1] or loc.get('href') != want[2]
+                or loc.get('xml:base') != base):
+            die(f'the dnf index lists a package that is not a listed signed rpm: {name[:80]!r}')
         seen.add(digest)
     if seen != set(expected):
         die('the dnf index leaves out a listed signed rpm')

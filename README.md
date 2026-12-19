@@ -111,7 +111,10 @@ the plan only for that choice:
   then leaves a file out of the site rather than letting it in.
 - Before signing, `sign-index` also checks with GitHub itself what the key is about to vouch for: each listed package
   is a full, not excluded release of a listed product (at most `keep` each), its `.deb` and signed `.rpm` are the
-  assets GitHub holds by digest, and the apt and dnf indexes name exactly those packages and digests.
+  assets GitHub holds by digest, and the apt and dnf indexes name exactly those packages and digests: `Packages` and
+  each compressed copy apt may fetch instead, which must be `Packages` itself, and `primary.xml` read as dnf's libsolv
+  reads it (element names as written; no doctype, no namespace declared below the root, one name, version, checksum
+  and location per package), from a `repomd.xml` listing only `primary`, `filelists` and `other`.
 - `deploy` publishes only the site `sign-index` built: `sign-index` records a hash over every path and file
   (`scripts/site-hash.sh`), and `deploy` checks the site it downloaded against it before Cloudflare sees it.
 - `_headers` serves everything with `Content-Security-Policy: … sandbox` and no script source, so nothing served under

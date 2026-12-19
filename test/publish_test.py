@@ -7,13 +7,16 @@ the artifacts they download. (test/e2e.sh drives the rest with real packages.)
   python3 -I test/publish_test.py
 """
 import contextlib
+import gzip
 import hashlib
 import importlib.util
 import io
 import json
+import lzma
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -436,6 +439,170 @@ class SignIndexSite(unittest.TestCase):
             with self.subTest(href=href):
                 put('rpm/repodata/repomd.xml', repomd.format(sha, href).encode())
                 assert_dies(self, why, publish.assemble, self.site, tempfile.mkdtemp(dir=self.out), expected, {})
+
+
+class CheckServed(unittest.TestCase):
+    """sign-index checks with GitHub what the indexes it signs name: the listed releases and digests, and that apt's
+    Packages (every compressed copy) and dnf's primary name exactly those, read as dnf's libsolv reads them."""
+
+    cfg = {'owner': 'o', 'packages_repo': 'packages', 'keep': 1,
+           'products': [{'package': 'app', 'repo': 'o/app', 'deb_asset': 'app.deb', 'rpm_asset': 'app.rpm',
+                         'exclude': set()}]}
+    rpm_href = 'packages/releases/download/app-v1.0.0/app-1.0.0-1.x86_64.rpm'
+    base = 'https://github.com/o/'
+    stanza = 'Package: app\nVersion: 1.0.0\nArchitecture: amd64\nFilename: pool/app/v1.0.0/app.deb\nSize: 1\n' \
+             'SHA256: ' + 'a' * 64 + '\n'
+    package = ('<package type="rpm"><name>app</name><arch>x86_64</arch><version epoch="0" ver="1.0.0" rel="1"/>'
+               '<checksum type="sha256" pkgid="YES">{sha}</checksum>'
+               '<location xml:base="https://github.com/o/" href="{href}"/><format><rpm:license>x</rpm:license>'
+               '</format></package>')
+    primary = ('<?xml version="1.0" encoding="UTF-8"?>\n<metadata xmlns="http://linux.duke.edu/metadata/common" '
+               'xmlns:rpm="http://linux.duke.edu/metadata/rpm" packages="1">{}</metadata>\n')
+
+    def setUp(self):
+        self.site = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.site)
+        self.listing = [{'package': 'app', 'version': '1.0.0', 'repo': 'o/app',
+                         'deb': 'https://github.com/o/app/releases/download/v1.0.0/app.deb', 'deb_sha256': 'a' * 64,
+                         'rpm': 'https://github.com/' + 'o/' + self.rpm_href, 'rpm_sha256': 'b' * 64}]
+        self.full = True
+        self.put_packages(self.stanza)
+        self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)))
+
+    def put(self, rel, data):
+        os.makedirs(os.path.dirname(os.path.join(self.site, rel)), exist_ok=True)
+        with open(os.path.join(self.site, rel), 'wb') as f:
+            f.write(data)
+
+    def put_packages(self, text, xz=None):
+        b = 'deb/dists/stable/main/binary-amd64/Packages'
+        self.put(b, text.encode())
+        self.put(b + '.gz', gzip.compress(text.encode()))
+        self.put(b + '.xz', lzma.compress((text if xz is None else xz).encode()))
+
+    def put_primary(self, xml, gz=None, kinds=('primary', 'filelists', 'other')):  # kinds: primary first
+        data = [('primary', gz if gz is not None else gzip.compress(xml.encode()))] + [(k, b'') for k in kinds[1:]]
+        hrefs = []
+        for kind, body in data:
+            href = f'repodata/{hashlib.sha256(body + kind.encode()).hexdigest()}-{kind}.xml.gz'
+            self.put('rpm/' + href, body)
+            hrefs.append(f'<data type="{kind}"><checksum type="sha256">x</checksum><location href="{href}"/></data>')
+        self.put('rpm/repodata/repomd.xml', ('<?xml version="1.0" encoding="UTF-8"?>\n<repomd '
+                 'xmlns="http://linux.duke.edu/metadata/repo" xmlns:rpm="http://linux.duke.edu/metadata/rpm">'
+                 + ''.join(hrefs) + '</repomd>\n').encode())
+
+    def source(self):
+        test = self
+
+        class S:
+            def releases(self, repo):
+                return [{'tag': 'v1.0.0', 'full': test.full, 'assets': {
+                    'app.deb': {'digest': 'sha256:' + 'a' * 64, 'uploaded': True}}}]
+
+            def signed_asset(self, repo, tag, name):
+                return {'digest': 'sha256:' + 'b' * 64, 'uploaded': True} if (repo, tag) == ('o/packages', 'app-v1.0.0') \
+                    else None
+        return S()
+
+    def check(self):
+        publish.check_served(self.cfg, self.site, self.source(), 'https://github.com', self.listing)
+
+    def test_good(self):
+        self.check()
+
+    def test_releases_and_digests_github_doesnt_vouch_for(self):
+        self.full = False
+        assert_dies(self, 'not a full release', self.check)
+        self.full = True
+        self.listing[0]['rpm_sha256'] = 'c' * 64
+        assert_dies(self, 'is not the listed signed rpm', self.check)
+
+    def test_a_compressed_packages_that_isnt_packages(self):
+        # apt reads Packages.xz when Release lists it: an extra stanza there must not pass because Packages is right.
+        self.put_packages(self.stanza, xz=self.stanza + '\n' + self.stanza.replace('v1.0.0', 'v0.9.0'))
+        assert_dies(self, 'Packages.xz is not Packages', self.check)
+
+    def test_a_bomb_is_refused_unread(self):
+        self.put('deb/dists/stable/main/binary-amd64/Packages.gz', gzip.compress(b'\0' * (publish.INDEX_MAX + 2)))
+        assert_dies(self, 'expands to more than', self.check)
+        self.setUp()
+        self.put_primary('', gz=gzip.compress(b' ' * (publish.INDEX_MAX + 2)))
+        assert_dies(self, 'expands to more than', self.check)
+
+    def test_primary_that_says_one_thing_to_this_check_and_another_to_dnf(self):
+        good = self.package.format(sha='b' * 64, href=self.rpm_href)
+        other = self.package.format(sha='c' * 64, href=self.rpm_href.replace('1.0.0', '0.9.0'))
+        for why, xml in (
+                ('not a listed signed rpm', self.primary.format(good + other)),
+                # Namespaces: a reader that processes them would skip this package, and libsolv, which doesn't, reads it.
+                ('namespace below its root', self.primary.format(good + other.replace(
+                    '<package ', '<package xmlns="urn:x" '))),
+                ('beside its packages', self.primary.format(good + other.replace('<package ', '<x:package ', 1)
+                                                            .replace('</package>', '</x:package>'))),
+                ("root is not createrepo_c's", self.primary.format(good).replace('metadata/common"', 'x"', 1)),
+                # A second checksum or location: one reader takes the first, another the last.
+                ('exactly one', self.primary.format(good.replace('</package>', '<checksum type="sha256">'
+                                                                 + 'c' * 64 + '</checksum></package>'))),
+                ('exactly one', self.primary.format(good.replace('</package>', '<location href="x"/></package>'))),
+                ('exactly one', self.primary.format(good.replace('<name>app</name>', ''))),
+                ('not a listed signed rpm', self.primary.format(good.replace('ver="1.0.0"', 'ver="9.0.0"'))),
+                ('not a listed signed rpm', self.primary.format(good.replace(' xml:base="https://github.com/o/"', ''))),
+                ('not a listed signed rpm', self.primary.format(good.replace('github.com/o/', 'evil.example/'))),
+                ('leaves out a listed signed rpm', self.primary.format('')),
+                ('has a doctype', self.primary.format(good).replace(
+                    '\n<metadata', '\n<!DOCTYPE m [<!ENTITY a "aaaa">]>\n<metadata'))):
+            with self.subTest(why=why, xml=xml):
+                self.put_primary(xml)
+                assert_dies(self, why, self.check)
+
+    def test_repomd_that_lists_a_primary_dnf_might_take_instead(self):
+        for kinds in (('primary', 'filelists', 'other', 'primary_zck'), ('primary', 'filelists', 'other', 'other'),
+                      ('primary', 'filelists')):
+            with self.subTest(kinds=kinds):
+                self.put_primary(self.primary.format(self.package.format(sha='b' * 64, href=self.rpm_href)),
+                                 kinds=kinds)
+                assert_dies(self, 'repomd.xml', self.check)
+
+
+class SiteHash(unittest.TestCase):
+    """scripts/site-hash.sh: deploy publishes only the site whose hash sign-index recorded, so any change to a path,
+    a file or a folder changes it, and a link or a name with a newline is refused."""
+
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'site-hash.sh')
+
+    def hash(self, d):
+        r = subprocess.run(['bash', self.script, d], capture_output=True, text=True)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    @staticmethod
+    def append(path):
+        with open(path, 'a') as f:
+            f.write('!')
+
+    def test_changes(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(os.path.join(d, 'deb', 'x'))
+        with open(os.path.join(d, 'index.html'), 'w') as f:
+            f.write('front')
+        first = self.hash(d)
+        self.assertRegex(first, r'^[0-9a-f]{64}$')
+        self.assertEqual(self.hash(d), first)
+        seen = {first}
+        for change in (lambda: os.mkdir(os.path.join(d, 'empty')),
+                       lambda: open(os.path.join(d, 'odd name'), 'w').close(),
+                       lambda: self.append(os.path.join(d, 'index.html')),
+                       lambda: os.rename(os.path.join(d, 'index.html'), os.path.join(d, 'index.htm'))):
+            change()
+            h = self.hash(d)
+            self.assertNotIn(h, seen)
+            seen.add(h)
+        os.mkdir(os.path.join(d, 'odd\nfolder'))
+        self.assertIsNone(self.hash(d))  # a newline in a name could forge a line of the listing
+        os.rmdir(os.path.join(d, 'odd\nfolder'))
+        self.assertIsNotNone(self.hash(d))
+        os.symlink('index.htm', os.path.join(d, 'link'))
+        self.assertIsNone(self.hash(d))
 
 
 class Workflow(unittest.TestCase):

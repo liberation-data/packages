@@ -171,7 +171,9 @@ b env GNUPGHOME=/work/gnupg python3 -I /src/scripts/publish.py sign-rpms --confi
 check "sign-rpms refuses a plan whose rpm file name isn't the package's" '[ "$rc" != 0 ] && grep -q "rpm file name" "$work/p-file.log"'
 cp -r "$work/site-1" "$work/site-unsigned" && rm -f "$work/site-unsigned/rpm/repodata/repomd.xml.asc" \
   "$work/site-unsigned/deb/dists/stable/InRelease" "$work/site-unsigned/deb/dists/stable/Release.gpg"
-printf 'x' >> "$work/site-unsigned/deb/dists/stable/main/binary-amd64/Packages.gz"
+python3 -I -c 'import gzip, sys  # the same Packages, compressed again: other bytes than Release lists
+d = sys.argv[1]; open(d + ".gz", "wb").write(gzip.compress(open(d, "rb").read(), compresslevel=1, mtime=1))' \
+  "$work/site-unsigned/deb/dists/stable/main/binary-amd64/Packages"
 pub sign-index --config /src/test/products.toml --public-key /work/keys/liberation-data.asc \
     --site-url "$site_url" --github "$github" --source local:/work/gh --site /work/site-unsigned --out /work/s-idx-signed --key-fpr "$fpr" > "$work/s-idx.log" 2>&1 && rc=0 || rc=$?
 check "sign-index refuses a site whose Packages.gz isn't what Release lists" '[ "$rc" != 0 ] && grep -q "is not the file" "$work/s-idx.log"'
@@ -214,9 +216,25 @@ x["deb_sha256"] = ("0" if x["deb_sha256"][0] != "0" else "1") + x["deb_sha256"][
 json.dump(d, open(p, "w"), indent=1)' "$work/s-digest/packages.json"
 sign_spoiled s-digest && rc=0 || rc=$?
 check "sign-index refuses a listing whose .deb isn't the one GitHub holds" '[ "$rc" != 0 ] && grep -q "is the listed one" "$work/s-digest.log" && [ ! -e "$work/s-digest-signed/deb/dists/stable/InRelease" ]'
+reindex() {  # reindex <name> [Packages.xz text]: compressed copies of that copy's Packages and a Release over them, as a
+  # taken-over index step would write them, so only sign-index's checks against GitHub stand in the way
+  local bin="$work/$1/deb/dists/stable/main/binary-amd64"
+  python3 -I -c 'import gzip, lzma, sys
+d = open(sys.argv[1] + "/Packages", "rb").read()
+open(sys.argv[1] + "/Packages.gz", "wb").write(gzip.compress(d))
+open(sys.argv[1] + "/Packages.xz", "wb").write(lzma.compress(sys.argv[2].encode() if len(sys.argv) > 2 else d))' "$bin" "${@:2}"
+  b bash -c "cd /work/$1/deb/dists/stable && apt-ftparchive -o APT::FTPArchive::MD5=false -o APT::FTPArchive::SHA1=false \
+    -o APT::FTPArchive::SHA512=false release . > /tmp/Release && mv /tmp/Release Release"
+}
 unsigned_copy s-pkgname && sed -i '0,/^Package: /s/^Package: .*/Package: other-name/' "$work/s-pkgname/deb/dists/stable/main/binary-amd64/Packages"
+reindex s-pkgname
 sign_spoiled s-pkgname && rc=0 || rc=$?
 check "sign-index refuses an apt index naming a package the listing doesn't" '[ "$rc" != 0 ] && grep -q "is not that package" "$work/s-pkgname.log"'
+unsigned_copy s-xz && reindex s-xz "$(cat "$work/s-xz/deb/dists/stable/main/binary-amd64/Packages")
+
+$(sed 's/v1\.0\.0/v0.9.0/; s/^Version: 1\.0\.0/Version: 0.9.0/' "$work/s-xz/deb/dists/stable/main/binary-amd64/Packages")"
+sign_spoiled s-xz && rc=0 || rc=$?
+check "sign-index refuses a Packages.xz (what apt reads) that isn't Packages" '[ "$rc" != 0 ] && grep -q "Packages.xz is not Packages" "$work/s-xz.log"'
 unsigned_copy s-good
 sign_spoiled s-good && rc=0 || rc=$?
 check "sign-index signs the index step's own site" '[ "$rc" = 0 ] && [ -s "$work/s-good-signed/deb/dists/stable/InRelease" ]'

@@ -113,7 +113,7 @@ class InspectRpm(unittest.TestCase):
         real = publish.rpm_query
         publish.rpm_query = lambda path, fmt: answers[fmt]
         self.addCleanup(setattr, publish, 'rpm_query', real)
-        return publish.inspect_rpm('x.rpm', {'package': 'app'}, '1.0.0', 'x')
+        return publish.inspect_rpm('x.rpm', {'package': 'app', 'obsoletes': frozenset({'old-app'})}, '1.0.0', 'x')
 
     def test_release_that_makes_an_unusable_asset_name_is_a_check(self):
         with self.assertRaisesRegex(publish.Check, 'not a usable asset name'):
@@ -121,7 +121,11 @@ class InspectRpm(unittest.TestCase):
 
     def test_obsoleting_another_package_is_a_check(self):
         with self.assertRaisesRegex(publish.Check, 'obsoletes other-product'):
-            self.inspect(obsoletes='app\nother-product\n')
+            self.inspect(obsoletes='app\nold-app\nother-product\n')
+
+    def test_obsoleting_a_former_name_products_toml_lists_passes_this_check(self):
+        with self.assertRaisesRegex(publish.Check, 'no SHA256 header digest'):  # past the obsoletes check, to the next
+            self.inspect(obsoletes='app\nold-app\n', identity='(none) (none)')
 
     def test_no_header_digest_is_a_check(self):
         with self.assertRaisesRegex(publish.Check, 'no SHA256 header digest'):
@@ -328,6 +332,10 @@ class LoadConfig(unittest.TestCase):
                 (self.good.replace('"app"', '"App"', 1), 'not a valid package name'),
                 (self.good.replace('keep = 3', 'keep = 0'), 'keep must be'),
                 (self.good + 'exclude = ["1.0.0"]\n', 'exclude must be'),
+                (self.good + 'obsoletes = ["app"]\n', 'obsoletes must be'),
+                (self.good + 'obsoletes = ["Old App"]\n', 'obsoletes must be'),
+                (self.good + 'obsoletes = ["app2"]\n' + self.product.replace('"app"', '"app2"').replace('o/app', 'o/app2'),
+                 'a product of this repository'),
                 (twice, 'listed once'),
                 (self.good.replace('[site]', '[place]'), 'needs a [site] table'),
                 (self.good.replace('slug = "example"', 'slug = "../x"'), 'site.slug'),
@@ -340,9 +348,10 @@ class LoadConfig(unittest.TestCase):
 
 CFG = {'owner': 'o', 'packages_repo': 'packages', 'keep': 2, 'name': 'Example', 'slug': 'example',
        'url': 'https://packages.example.com',
-       'products': [{'package': 'app', 'repo': 'o/app', 'deb_asset': 'app.deb', 'rpm_asset': 'app.rpm', 'exclude': set()},
+       'products': [{'package': 'app', 'repo': 'o/app', 'deb_asset': 'app.deb', 'rpm_asset': 'app.rpm', 'exclude': set(),
+                     'obsoletes': frozenset({'old-app'})},
                     {'package': 'kit', 'repo': 'o/kit', 'deb_asset': 'kit.deb', 'rpm_asset': 'kit.rpm',
-                     'exclude': {'v0.9.0'}}]}
+                     'exclude': {'v0.9.0'}, 'obsoletes': frozenset()}]}
 
 
 def record(package='app', version='1.0.0', **change):
@@ -458,10 +467,17 @@ class Policy(unittest.TestCase):
                                                                'rpm.arch': 'noarch', 'rpm.provides': ['app = 1.0.0']})]))
 
     def test_relations_that_act_on_other_packages(self):
-        for key, why in (('rpm.obsoletes', 'Obsoletes'), ('rpm.conflicts', 'Conflicts'), ('deb.Conflicts', 'Conflicts'),
-                         ('deb.Breaks', 'Breaks'), ('deb.Replaces', 'Replaces')):
-            with self.subTest(key=key):
-                self.refused(why, record(**{key: ['bash']}))
+        # Only a former name products.toml lists for the product, exactly and unversioned: never another package, a
+        # versioned one, or another product's former name.
+        keys = (('rpm.obsoletes', 'Obsoletes'), ('rpm.conflicts', 'Conflicts'), ('deb.Conflicts', 'Conflicts'),
+                ('deb.Breaks', 'Breaks'), ('deb.Replaces', 'Replaces'))
+        for key, why in keys:
+            for value in (['bash'], ['old-app < 2.0'], ['old-app (<< 2.0)'], ['old-app | bash'], ['old-app:any']):
+                with self.subTest(key=key, value=value):
+                    self.refused(why, record(**{key: value}))
+            with self.subTest(key=key, kit=True):
+                self.refused(why, record('kit', **{key: ['old-app']}))
+        self.assertTrue(publish.check_records(CFG, [record(**{k: ['old-app'] for k, _ in keys})]))
 
     def test_provides_only_its_own_names(self):
         for key, value in (('rpm.provides', ['bash']), ('rpm.provides', ['/usr/bin/app']), ('rpm.provides', ['app = 9.0.0-1']),

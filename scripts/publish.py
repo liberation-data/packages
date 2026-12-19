@@ -121,6 +121,7 @@ def load_config(path):
     for p in cfg.get('product', []):
         pkg, repo = p.get('package'), p.get('repo')
         deb, rpm, exclude = p.get('deb_asset'), p.get('rpm_asset'), p.get('exclude', [])
+        obsoletes = p.get('obsoletes', [])
         if not (isinstance(pkg, str) and PACKAGE.match(pkg)):
             die(f'{path}: package {pkg!r} is not a valid package name')
         if not (isinstance(repo, str) and repo.count('/') == 1 and repo.split('/')[0] == owner
@@ -133,10 +134,18 @@ def load_config(path):
             die(f'{path}: {pkg}: deb_asset must end .deb and rpm_asset .rpm')
         if not (isinstance(exclude, list) and all(isinstance(t, str) and TAG.match(t) for t in exclude)):
             die(f'{path}: {pkg}: exclude must be a list of vX.Y.Z tags')
+        if not (isinstance(obsoletes, list) and all(isinstance(o, str) and PACKAGE.match(o) and o != pkg
+                                                    for o in obsoletes)):
+            die(f'{path}: {pkg}: obsoletes must be a list of other package names (the product\'s former names)')
         if pkg in seen or repo in {q['repo'] for q in products}:
             die(f'{path}: {pkg}: each package and each repo may be listed once')
         seen.add(pkg)
-        products.append({'package': pkg, 'repo': repo, 'deb_asset': deb, 'rpm_asset': rpm, 'exclude': set(exclude)})
+        products.append({'package': pkg, 'repo': repo, 'deb_asset': deb, 'rpm_asset': rpm, 'exclude': set(exclude),
+                         'obsoletes': frozenset(obsoletes)})
+    names = {q['package'] for q in products}
+    for q in products:
+        if q['obsoletes'] & names:
+            die(f'{path}: {q["package"]}: obsoletes names {sorted(q["obsoletes"] & names)}, a product of this repository')
     return {'owner': owner, 'packages_repo': packages_repo, 'keep': keep, 'products': products,
             'name': name, 'slug': slug, 'url': url}
 
@@ -338,9 +347,11 @@ def inspect_rpm(path, product, version, label):
         raise Check(f'{label}: {file_name!r} is not a usable asset name (release {rel!r})')
     # dnf upgrade installs a repository package that obsoletes an installed one, on every machine with this repository:
     # so one product could replace another product, or a system package, where it was never installed.
-    obsoletes = [o for o in rpm_query(path, '[%{OBSOLETENAME}\\n]').splitlines() if o and o != name]
+    obsoletes = [o for o in rpm_query(path, '[%{OBSOLETENAME}\\n]').splitlines()
+                 if o and o != name and o not in product['obsoletes']]
     if obsoletes:
-        raise Check(f'{label}: it obsoletes {", ".join(obsoletes)}; a package here may obsolete only itself')
+        raise Check(f'{label}: it obsoletes {", ".join(obsoletes)}; a package here may obsolete only itself '
+                    f'(and the former names products.toml lists for it)')
     identity = rpm_identity(path)
     paths = out(['rpm', '-qlp', '--nosignature', '--nodigest', path]).splitlines()
     marker_path = f'/usr/share/{product["package"]}/installed-by-package'
@@ -603,7 +614,7 @@ def own_names(package, version):
 def check_record(cfg, x):
     """One record held to policy, or Check: a listed product's package from its own repo, the release's version, epoch
     0, an architecture this repository serves, every string plain (shape), no relation that acts on other packages
-    (Obsoletes, Conflicts, Breaks, Replaces), Provides of its own names only, and Requires and Depends on package
+    (Obsoletes, Conflicts, Breaks, Replaces) but of its former names, Provides of its own names only, and Requires and Depends on package
     names, or for rpm on files the distribution provides, never on a path of this repository's products."""
     shape(x, RECORD_KEYS, 'a record')
     label = f'{x["package"]} {x["version"]}'
@@ -628,9 +639,13 @@ def check_rpm(cfg, p, version, r, label):
         raise Check(f'{label}: the rpm\'s release {r["release"]!r} does not make a usable file name')
     if r['size'] < 1 or not SHA256.fullmatch(r['sha256']):
         raise Check(f'{label}: the rpm\'s size or sha256 is not a file\'s')
+    # A former name products.toml lists (a rename, so the old package is replaced, not installed beside): exactly that
+    # name, unversioned. Nothing else: dnf would act on it on every machine with this repository.
     for k in ('obsoletes', 'conflicts'):
-        if r[k]:
-            raise Check(f'{label}: the rpm {k.capitalize()} {r[k][0]!r}; a package here {k[:-1]}s nothing')
+        for d in r[k]:
+            if d not in p['obsoletes']:
+                raise Check(f'{label}: the rpm {k.capitalize()} {d!r}; a package here {k[:-1]}s only the former names '
+                            f'products.toml lists for it, unversioned')
     for d in r['requires']:
         m = RPM_DEP.fullmatch(d)
         if not (m or RPM_RICH.fullmatch(d)):
@@ -668,8 +683,10 @@ def check_deb(p, version, d, label):
     if d['Size'] < 1 or not SHA256.fullmatch(d['SHA256']):
         raise Check(f'{label}: the deb\'s size or SHA256 is not a file\'s')
     for k in ('Conflicts', 'Breaks', 'Replaces'):
-        if d[k]:
-            raise Check(f'{label}: the deb {k} {d[k][0]!r}; a package here names no other package so')
+        for c in d[k]:
+            if c not in p['obsoletes']:
+                raise Check(f'{label}: the deb {k} {c!r}; a package here names so only the former names products.toml '
+                            f'lists for it, unversioned')
     for k in ('Pre-Depends', 'Depends', 'Recommends'):
         for c in d[k]:
             if not all(DEB_ALT.fullmatch(a) for a in c.split(' | ')):
@@ -770,7 +787,7 @@ def primary_xml(cfg, github, records):
     def package(x):
         r = x['rpm']
         relations = ''.join(f'<rpm:{k}>{"".join(rpm_entry(d) for d in r[k])}</rpm:{k}>'
-                            for k in ('provides', 'requires') if r[k])
+                            for k in ('provides', 'requires', 'conflicts', 'obsoletes') if r[k])
         return (f'<package type="rpm"><name>{esc(r["name"])}</name><arch>{esc(r["arch"])}</arch>{version_element(r)}'
                 f'<checksum type="sha256" pkgid="YES">{esc(r["sha256"])}</checksum>'
                 f'<summary>{esc(summary(cfg, x))}</summary><description>{esc(summary(cfg, x))}</description>'
@@ -810,7 +827,8 @@ def packages_text(cfg, records):
         d = x['deb']
         fields = [('Package', d['Package']), ('Version', d['Version']), ('Architecture', d['Architecture']),
                   ('Maintainer', cfg['name']), ('Installed-Size', d['Installed-Size'])]
-        fields += [(k, ', '.join(d[k])) for k in ('Pre-Depends', 'Depends', 'Recommends', 'Provides') if d[k]]
+        fields += [(k, ', '.join(d[k])) for k in ('Pre-Depends', 'Depends', 'Recommends', 'Provides', 'Conflicts',
+                                                  'Breaks', 'Replaces') if d[k]]
         fields += [('Filename', deb_path(cfg, x)), ('Size', d['Size']), ('SHA256', d['SHA256']),
                    ('Description', summary(cfg, x))]
         return ''.join(f'{k}: {v}\n' for k, v in fields)

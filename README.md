@@ -81,7 +81,8 @@ product in [`products.toml`](products.toml):
 2. Download each release's `.deb` and `.rpm` and check them against the digests GitHub gives.
 3. Check each package's name, version and architecture, and the [installed-by-package marker](#installed-by-package-packaged-apps-dont-update-themselves).
    An `.rpm` may not obsolete any other package: dnf would install it in place of that package on every machine with
-   this repository, including machines that never installed this product.
+   this repository, including machines that never installed this product. The one exception is a product's former
+   names, which `products.toml` lists for it (`obsoletes`: a rename, such as fornax-studio's from kiln-studio).
 4. Sign each new `.rpm` once (a signed copy already attached is checked and reused, never signed again).
 5. Read each package's record (name, version, size, digest, dependencies), check every record, then write the indexes
    from the checked records and sign them.
@@ -114,7 +115,8 @@ keyed jobs trust the plan only for that choice:
   - every string in a narrow charset: `[A-Za-z0-9._+~:-]` for names and versions, and for relations those and
     `()|,<>=`, space and (rpm file requirements) `/`; `<` and `>` only in an operator. No line break, and none of
     `&"'`. The writers escape every value even so;
-  - no Obsoletes, Conflicts, Breaks or Replaces: each acts on packages a machine got elsewhere;
+  - no Obsoletes, Conflicts, Breaks or Replaces, each of which acts on packages a machine got elsewhere, except the
+    product's former names from `products.toml`, exactly and unversioned;
   - Provides only the package's own name, its arch-qualified name (`name(x86-64)`, which rpm adds) and its line's name
     (`fornax4j-0.4` for any `fornax4j 0.4.x`), at the package's own version (an rpm's always with `= version`:
     rpm takes an unversioned provide as meeting any version); so no file path, soname or other package;
@@ -165,7 +167,8 @@ package here provides are its own (above). So:
 - The index job reads each package with `rpm` and `dpkg-deb`. Taken over through a crafted package, it could put other
   dependencies or provides in a record, within the policy: a dependency on another package name, a soname or a
   distribution file, a provide of the package's own names at its own version. It cannot name another package or
-  version, another digest or size, an Obsoletes, Conflicts, Breaks or Replaces, a provide of anything else, or any text
+  version, another digest or size, an Obsoletes, Conflicts, Breaks or Replaces of anything but its former names, a
+  provide of anything else, or any text
   that isn't a value of that shape. apt and dnf still check each package's bytes against the indexes, and dnf each
   rpm's own signature, and rpm and dpkg install from the package's own header, not the index.
 - `index` takes a signed `.rpm` on this repository's releases by its digest. Only `sign-rpms` and the maintainers
@@ -197,7 +200,8 @@ POST https://api.github.com/repos/liberation-data/packages/dispatches
 - **The packages:**
   - each package's own name is `package`, and its version is the tag without the `v` (the `.rpm` with no epoch);
   - each carries the installed-by-package marker (below);
-  - each keeps to the policy above: no Obsoletes, Conflicts, Breaks or Replaces, provides only its own names, and
+  - each keeps to the policy above: no Obsoletes, Conflicts, Breaks or Replaces but of its former names in
+    `products.toml`, provides only its own names, and
     depends on other products by package name (see **Dependencies**). A release that doesn't is skipped, and a
     dispatched one fails the run.
 - **The token:** a fine-grained personal access token owned by **liberation-data**, for the repository

@@ -8,6 +8,9 @@
 #              under `owner`: the apt redirects (_redirects) send /deb/pool/<repo name>/<tag>/<file> to it.
 # - deb_asset, rpm_asset: the release assets' names, exactly.
 # - exclude:   tags never to publish (a pulled release). The releases themselves are left as they are.
+# - obsoletes: the product's former package names, exactly (a rename): the .rpm may obsolete them and the .deb name them
+#              in Conflicts, Breaks and Replaces, unversioned, so the new package replaces the old one where it was
+#              installed. Nothing else: a package here otherwise obsoletes, conflicts with and replaces only itself.
 
 owner = "liberation-data"
 packages_repo = "packages"   # this repository: signed .rpm files are attached to its releases, <package>-v<version>
@@ -27,6 +30,9 @@ repo = "liberation-data/fornax-studio"
 deb_asset = "fornax-studio-linux-amd64.deb"
 rpm_asset = "fornax-studio-linux-x86_64.rpm"
 exclude = []
+# Renamed from Kiln Studio: fornax-studio v0.1.0 to v0.2.x released kiln-studio .rpm and .deb files, which some
+# machines installed from GitHub. Without this, dnf and apt would leave kiln-studio installed beside fornax-studio.
+obsoletes = ["kiln-studio"]
 
 [[product]]
 package = "drivine-studio"

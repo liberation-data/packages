@@ -430,12 +430,12 @@ class Policy(unittest.TestCase):
                 self.refused('Provides', record(**{key: value}))
 
     def test_dependencies(self):
-        # rpm: package names, sonames and the distribution's files; never a path of this repository's products, which
-        # nothing here provides. deb: package names only, alternatives allowed.
+        # rpm: package names, sonames and the shells and env (FILE_REQUIRES); any other path could be one of this
+        # repository's products, which nothing here provides. deb: package names only, alternatives allowed.
         for value in (['/opt/App/run'], ['/usr/share/app/x'], ['/usr/lib/kit/libx.so'], ['/usr/bin/../../opt/x'],
-                      ['/usr/bin/App-helper']):
+                      ['/usr/bin/App-helper'], ['/usr/bin/fornax'], ['/bin/sh/x'], ['/usr/bin/python3']):
             with self.subTest(value=value):
-                self.refused('a path of this repository', record(**{'rpm.requires': value}))
+                self.refused('a path not among', record(**{'rpm.requires': value}))
         for value in (['(gtk3 and nss)'], ['(gtk3 if nss)'], ['(gtk3)'], ['(/bin/sh or bash)'], ['((a or b) or c)'],
                       ['(a or b) or c'], ['app >= '], ['app >= 1.0-1-2'], ['app => 1.0'], ['app>=1.0']):
             with self.subTest(value=value):
@@ -444,7 +444,7 @@ class Policy(unittest.TestCase):
             for value in (['/bin/sh'], ['libc6 (> 2.34)'], ['a|b'], ['A'], ['x (>= )']):
                 with self.subTest(key=key, value=value):
                     self.refused('not package names', record(**{key: value}))
-        publish.check_records(CFG, [record(**{'rpm.requires': ['bash >= 1:5.0-1', 'perl(Foo::Bar)', '/etc/os-release',
+        publish.check_records(CFG, [record(**{'rpm.requires': ['bash >= 1:5.0-1', 'perl(Foo::Bar)', '/usr/bin/env',
                                                                '(libXtst or libXtst6)', '(a >= 1.0 or b.so()(64bit))'],
                                               'deb.Pre-Depends': ['dpkg (>= 1.15)'],
                                               'deb.Recommends': ['libappindicator3-1:any | ayatana (<< 2~)']})])

@@ -609,8 +609,8 @@ def check_rpm(cfg, p, version, r, label):
         m = RPM_DEP.fullmatch(d)
         if not (m or RPM_RICH.fullmatch(d)):
             raise Check(f'{label}: the rpm Requires {d!r}, which is not "name [op version]" or "(a or b)" of those')
-        if m and m['name'].startswith('/') and products_path(cfg, m['name']):
-            raise Check(f'{label}: the rpm Requires {d!r}, a path of this repository\'s products: name the package')
+        if m and m['name'].startswith('/') and m['name'] not in FILE_REQUIRES:
+            raise Check(f'{label}: the rpm Requires {d!r}, a path not among {sorted(FILE_REQUIRES)}: name the package')
     names = own_names(p['package'], version)
     for d in r['provides']:
         m = RPM_DEP.fullmatch(d)
@@ -625,13 +625,10 @@ def check_rpm(cfg, p, version, r, label):
 ISA = {'x86_64': 'x86-64'}  # rpm's arch-qualified provide, name(x86-64), which rpm adds itself
 
 
-def products_path(cfg, path):
-    """Whether a required path is, or may be, one this repository's products install: anything in /opt (where they
-    install), a folder or file named for one of them, or a path with . or .. in it. The indexes list no files, so such
-    a requirement could only be met by a package from elsewhere: a dependency between products names the package."""
-    parts = path.split('/')[1:]
-    return (parts[0] == 'opt' or any(c in ('.', '..') for c in parts)
-            or any(c.lower().startswith(p['package']) for c in parts for p in cfg['products']))
+# The only files an rpm here may require: the shells and env rpm adds for scriptlets and #! lines, which every
+# distribution's own repositories provide. Any other path could be one of this repository's products (they install
+# commands outside their prefix too), which a dependency between products must name as a package.
+FILE_REQUIRES = frozenset({'/bin/sh', '/bin/bash', '/usr/bin/sh', '/usr/bin/bash', '/usr/bin/env'})
 
 
 def check_deb(p, version, d, label):

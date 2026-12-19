@@ -143,10 +143,14 @@ keyed jobs trust the plan only for that choice:
 **Dependencies.** The indexes list no files, so nothing in this repository provides a file path, and the only names a
 package here provides are its own (above). So:
 - **rpm Requires** may name a package, a soname or capability (`libc.so.6()(64bit)`, `rtld(GNU_HASH)`), or a file the
-  distribution's own repositories provide (`/bin/sh`, `/usr/bin/env`, which rpm adds itself), each as
-  `name [op version]` in the charset, or alternatives of those as rpm writes them, `(libXtst or libXtst6)` (no `and`,
-  `if` or `with`, and no paths in them). A path in `/opt` (where the products install), or with a folder or file named
-  for one of this repository's products, or with `.` or `..` in it, is refused.
+  distribution's own repositories provide, which is only the shells and env rpm adds itself (`/bin/sh`, `/bin/bash`,
+  `/usr/bin/sh`, `/usr/bin/bash`, `/usr/bin/env`), each as `name [op version]` in the charset, or alternatives of
+  those as rpm writes them, `(libXtst or libXtst6)` (no `and`, `if` or `with`, and no paths in them). Any other path
+  is refused: it could be a file one of this repository's products installs, and those install commands outside their
+  prefix too. A release whose rpm needs another is skipped with a warning by `check`.
+- **A dependency on another repository.** If no release here provides a required name at the required version, an
+  enabled repository elsewhere could; the client takes whichever it finds. Name dependencies that only this
+  repository's products provide (`fornax4j-0.4`).
 - **A dependency between products names the package**, with a version where it needs one: worlds'
   `fornax4j-0.4 >= 0.4.6`, which `fornax4j` 0.4.x provides as its line's name. Never a file the other product installs.
 - **deb Depends, Pre-Depends and Recommends** are package names only, each `name [(op version)]`, alternatives with

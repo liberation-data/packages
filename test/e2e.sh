@@ -157,6 +157,9 @@ check "index refuses an apt stanza the plan doesn't publish" '[ "$rc" != 0 ] && 
 spoil_plan p-sha 'import re; p["packages"] = re.sub("SHA256: [0-9a-f]+", "SHA256: " + "1" * 64, p["packages"])'
 index_from p-sha > "$work/p-sha.log" 2>&1 && rc=0 || rc=$?
 check "index refuses an apt stanza whose sha256 isn't the release asset's" '[ "$rc" != 0 ] && grep -q "is not that package" "$work/p-sha.log"'
+spoil_plan p-field 'p["packages"] = p["packages"].replace("\nVersion:", "\nConflicts: libc6\nVersion:", 1)'
+index_from p-field > "$work/p-field.log" 2>&1 && rc=0 || rc=$?
+check "index refuses an apt stanza with a field the .deb doesn't give" '[ "$rc" != 0 ] && grep -q "is not what the release .deb files give" "$work/p-field.log"'
 spoil_plan p-prod 'p["releases"][0]["repo"] = "liberation-data/other"'
 index_from p-prod > "$work/p-prod.log" 2>&1 && rc=0 || rc=$?
 check "index refuses a plan naming a product products.toml doesn't list" '[ "$rc" != 0 ] && grep -q "does not list" "$work/p-prod.log"'

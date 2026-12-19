@@ -11,7 +11,7 @@
 # secrets (scripts/publish.py describes each step):
 #   check       no secret    downloads every candidate release and checks it with dpkg-deb, rpm, cpio, apt-ftparchive
 #   sign-rpms   the key      signs each planned .rpm not yet signed (rpmsign), once GitHub confirms its bytes
-#   index       no secret    checks the plan against GitHub again and builds the unsigned site (createrepo_c)
+#   index       no secret    checks the plan against GitHub again (apt-ftparchive) and builds the unsigned site (createrepo_c)
 #   sign-index  the key      signs repomd.xml and Release, once Release's hashes are the site's files
 #   deploy      Cloudflare   deploys a preview, checks it, deploys it live, checks that, and rolls back if that fails
 # No job restores a cache. The keyed and deploy jobs run in the `publish` environment, which only `main` may use. One
@@ -275,6 +275,7 @@ jobs:
           echo "Live now: ${id:-none}"
 
       - name: Deploy live
+        id: golive
         run: |
           npx --yes wrangler@4.175.0 pages deploy site --project-name "$PAGES_PROJECT" --branch main \
             --commit-hash "$GITHUB_SHA" --commit-message "Publish run $GITHUB_RUN_ID" --commit-dirty=true
@@ -283,8 +284,10 @@ jobs:
         id: live
         run: python3 -I scripts/verify-site.py --site-url "$SITE_URL" --public-key "$PUBLIC_KEY" --expect site --wait 300
 
+      # Whenever the live deploy was attempted and the live site wasn't then checked: wrangler can fail after the
+      # switch, and a cancelled or timed-out check leaves an unchecked site live.
       - name: Roll back
-        if: failure() && steps.live.conclusion == 'failure'
+        if: always() && steps.golive.outcome != 'skipped' && steps.golive.outcome != '' && steps.live.outcome != 'success'
         run: |
           set -euo pipefail
           [ -n "$PREVIOUS_DEPLOYMENT" ] || { echo "::error::the live site doesn't check out, and there's no earlier deployment to go back to"; exit 1; }

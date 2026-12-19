@@ -90,10 +90,20 @@ product in [`products.toml`](products.toml):
 plan: which releases passed, their digests, and apt's `Packages` text. The keyed jobs trust the plan only for that
 choice:
 - `sign-rpms` signs a planned `.rpm` only once GitHub confirms its bytes are that release's asset, and runs no package
-  tool but `rpmsign` and `rpmkeys`;
+  tool but `rpmsign`, `rpmkeys` and `rpm -qp` (for the header digests);
 - `index` (no secrets) checks the plan against GitHub and `products.toml` again (full releases of listed products,
-  within `keep`, assets' digests, every apt stanza), then runs `createrepo_c`;
+  within `keep`, assets' digests, every apt stanza, which `apt-ftparchive` must give again from the `.deb` files), then
+  runs `createrepo_c`;
 - `sign-index` signs `repomd.xml` and `Release` only after checking that `Release`'s hashes are the site's files.
+
+**What the split doesn't cover, on purpose.** The trust boundary is the key, not every parser:
+- The plan still chooses which releases pass. A check job taken over through a crafted package could name another
+  full release of a listed product (one without the marker, say), and it would be signed and listed. That release is
+  still our own repository's, with GitHub's digest.
+- The index job runs `createrepo_c` and `apt-ftparchive` over product packages. A parser exploit there could shape the
+  indexes `sign-index` then signs; `sign-index` checks only that `Release` matches its files.
+- `index` takes a signed `.rpm` on this repository's releases by its digest. Only `sign-rpms` and the maintainers
+  attach files there, and dnf checks every rpm's own signature.
 
 No job restores a cache. `apt`'s indexes carry SHA256 alone, the hash GitHub gives for a release asset, so every hash
 apt checks is one the run checked.

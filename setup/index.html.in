@@ -16,7 +16,7 @@
 </head>
 <body>
 <h1>@NAME@ packages</h1>
-<p>Signed dnf and apt repositories for Fornax4j Studio, Drivine Studio and Liberation Mail. Add one once, and <code>dnf upgrade</code> or <code>apt upgrade</code> keeps them up to date.</p>
+<p>Signed dnf and apt repositories. Add one once, and <code>dnf upgrade</code> or <code>apt upgrade</code> keeps them up to date.</p>
 
 <h2>Fedora, RHEL and other dnf systems</h2>
 <pre><code>sudo curl -fsSLo /etc/yum.repos.d/@SLUG@.repo @SITE_URL_HTML@/@SLUG@.repo &amp;&amp; sudo dnf install @EXAMPLE@</code></pre>
@@ -29,7 +29,7 @@
 <p><a href="@SLUG@.asc">@SLUG@.asc</a>, fingerprint <code>@FINGERPRINT@</code>. dnf shows it when it first imports the key; check it there, or with <code>gpg --show-keys @SLUG@.asc</code>.</p>
 
 <h2>Earlier versions</h2>
-<p>The last three releases of each stay in the repositories: <code>sudo dnf downgrade fornax-studio</code>, or <code>sudo apt install @EXAMPLE@=0.4.2</code>.</p>
+<p>The newest @KEEP@ releases of each stay in the repositories: <code>sudo dnf downgrade @EXAMPLE@</code>, or <code>sudo apt install @EXAMPLE@=0.4.2</code>.</p>
 <table>
 @PACKAGES@</table>
 

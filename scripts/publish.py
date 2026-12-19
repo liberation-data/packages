@@ -35,8 +35,8 @@ usage: publish.py check      --config products.toml --work DIR --public-key keys
                              [--site-url]
        Every step but sign-index also takes [--source github | --source local:DIR] [--github https://github.com].
 The keyed steps (sign-rpms, sign-index; all) need GNUPGHOME to hold the secret key FPR. Tools: gh (github source),
-curl; check: dpkg-deb, rpm, rpm2cpio, cpio, rpmkeys, apt-ftparchive; sign-rpms: rpmsign, rpmkeys; index: createrepo_c,
-apt-ftparchive; sign-index: gpg.
+curl; check: dpkg-deb, rpm, rpm2cpio, cpio, rpmkeys, apt-ftparchive; sign-rpms: rpm, rpmsign, rpmkeys; index:
+createrepo_c, apt-ftparchive; sign-index: gpg.
 """
 import argparse
 import gzip
@@ -444,9 +444,11 @@ WEAK = ['-o', 'APT::FTPArchive::MD5=false', '-o', 'APT::FTPArchive::SHA1=false',
 # check       no key. Reads every release, downloads and checks the packages with dpkg-deb, rpm, cpio and
 #             apt-ftparchive, and writes the plan: which releases to publish, their digests, the apt Packages text.
 # sign-rpms   the key. Signs each planned .rpm not yet signed, after checking with GitHub that its bytes are the
-#             release asset the plan names; attaches it here. Runs no package tool but rpmsign and rpmkeys.
+#             release asset the plan names; attaches it here. Runs no package tool but rpmsign, rpmkeys and rpm -qp
+#             (the header digests).
 # index       no key. Checks the plan against GitHub again (full releases of listed products, assets' digests, each
-#             apt stanza), downloads the signed .rpm files and writes the unsigned site.
+#             apt stanza, which apt-ftparchive must give again from the .deb files), downloads the signed .rpm files
+#             and writes the unsigned site.
 # sign-index  the key. Signs repomd.xml and Release, after checking Release's hashes are the site's files.
 
 def check_step(cfg, source, require, work, cache, public_key):
@@ -537,11 +539,15 @@ def sign_rpms_step(cfg, plan, source, work, cache, public_key, fpr):
 STANZA_FIELDS = ('Package', 'Version', 'Architecture', 'Filename', 'Size', 'SHA256')
 
 
+def split_stanzas(text):
+    return [s for s in re.split(r'\n\n+', text.strip('\n')) if s] if text.strip() else []
+
+
 def check_packages(text, expected):
     """apt-ftparchive's Packages text from the check step, against what each planned .deb must be: its stanza names
     that package, its version, pool/<repo>/<tag>/<asset> and the release asset's sha256. Every stanza is one planned
     .deb and every planned .deb has one stanza. expected: {Filename: (package, version, sha256)}."""
-    stanzas = [s for s in re.split(r'\n\n+', text.strip('\n')) if s] if text.strip() else []
+    stanzas = split_stanzas(text)
     if len(stanzas) != len(expected):
         die(f'the plan\'s Packages has {len(stanzas)} stanzas for {len(expected)} packages')
     seen = set()
@@ -608,7 +614,7 @@ def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, s
             die('the signed list is not a sign-rpms step\'s output')
         by_key[(s.get('package'), s.get('tag'))] = s
     repo = f'{cfg["owner"]}/{cfg["packages_repo"]}'
-    rpms, listing, expected = [], [], {}
+    rpms, debs, listing, expected = [], [], [], {}
     for p, r, assets in planned(cfg, plan, source):
         tag = r['tag']
         s = r.get('signed') or by_key.get((p['package'], tag))
@@ -621,16 +627,22 @@ def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, s
             die(f'{repo} {rtag} {name} is not the signed rpm the signing step made')
         try:
             path = download(source, asset, cache, f'{repo} {rtag} {name}')
+            deb = download(source, assets[p['deb_asset']], cache, f'{p["repo"]} {tag} {p["deb_asset"]}')
         except Check as e:
             die(str(e))
         rpms.append((rtag, name, path))
         repo_name = p['repo'].split('/')[1]
+        debs.append((repo_name, tag, p['deb_asset'], deb))
         expected[f'pool/{repo_name}/{tag}/{p["deb_asset"]}'] = (p['package'], tag[1:], r['deb_sha256'])
         listing.append({'package': p['package'], 'version': tag[1:], 'repo': p['repo'],
                         'deb': f'{github}/{p["repo"]}/releases/download/{tag}/{p["deb_asset"]}',
                         'deb_sha256': r['deb_sha256'],
                         'rpm': f'{github}/{repo}/releases/download/{rtag}/{name}', 'rpm_sha256': s['sha256']})
     check_packages(plan['packages'], expected)
+    # Every field of every stanza, not just those above (Depends, Conflicts, Provides...): the .deb files GitHub vouches
+    # for must give the plan's Packages. (Order aside: apt-ftparchive lists the pool as the file system does.)
+    if sorted(split_stanzas(apt_packages(debs, work))) != sorted(split_stanzas(plan['packages'])):
+        die('the plan\'s Packages is not what the release .deb files give')
 
     build_dnf(cfg, rpms, site, work, github)
     build_apt(cfg, plan['packages'], site)
@@ -655,7 +667,7 @@ def index_step(cfg, plan, signed, source, work, cache, site, github, site_url, s
                   'instead, or as well.</p>') if len(names) > 1 else ''
         page = fill(f.read(), {**values, 'NAME': html.escape(cfg['name']), 'SITE_URL_HTML': html.escape(site_url),
                                'PACKAGES': rows, 'EXAMPLE': html.escape(names[0] if names else 'PACKAGE'),
-                               'OTHERS': others})
+                               'OTHERS': others, 'KEEP': str(cfg['keep'])})
     with open(os.path.join(site, 'index.html'), 'w') as f:
         f.write(page)
     shutil.copyfile(public_key, os.path.join(site, cfg['slug'] + '.asc'))

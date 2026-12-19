@@ -296,7 +296,8 @@ python3 -I test/publish_test.py           # publish.py's checks and release choi
 
 **`test/e2e.sh`** builds dummy releases in a container with the publish runner's tools, signs them with a throwaway
 key, and publishes them with `scripts/publish.py`'s four steps, as the workflow runs them: `check` and `index` in a
-keyring with no secret key. Spoiled plans and sites must be refused by the keyed steps. Local stand-ins replace the site (applying the built `_redirects`),
+keyring with no secret key. Spoiled plans and sites must be refused by the step that reads them (`sign-rpms`,
+`index` or `sign-index`). Local stand-ins replace the site (applying the built `_redirects`),
 github.com and GitHub's asset host. Then Fedora and Ubuntu clients:
 - add the repository as above;
 - install, upgrade and roll back;

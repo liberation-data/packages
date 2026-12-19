@@ -212,6 +212,41 @@ class SignedAsset(unittest.TestCase):
         assert_dies(self, 'reading o/packages release app-v1.0.0', self.asset, '', 'HTTP 502: Bad Gateway', 1)
 
 
+class Planned(unittest.TestCase):
+    """The keyed sign-rpms step trusts the plan only for its choice of releases: each must be a full, listed release
+    within `keep`, whose assets have the digests GitHub gives, or nothing is signed."""
+
+    cfg = {'keep': 1, 'products': [{'package': 'app', 'repo': 'o/app', 'deb_asset': 'a.deb', 'rpm_asset': 'a.rpm',
+                                    'exclude': set()}]}
+
+    @staticmethod
+    def source(full=True):
+        assets = {'a.deb': {'digest': 'sha256:' + 'd' * 64, 'uploaded': True},
+                  'a.rpm': {'digest': 'sha256:' + 'r' * 64, 'uploaded': True}}
+        rels = [{'tag': 'v1.0.0', 'full': full, 'assets': assets}, {'tag': 'v0.9.0', 'full': True, 'assets': assets}]
+        return type('S', (), {'releases': lambda self, repo: rels})()
+
+    @staticmethod
+    def plan(**changes):
+        r = {'package': 'app', 'repo': 'o/app', 'tag': 'v1.0.0', 'deb_sha256': 'd' * 64, 'rpm_sha256': 'r' * 64,
+             'rpm_file': 'app-1.0.0-1.x86_64.rpm', **changes}
+        return {'releases': [r], 'packages': ''}
+
+    def test_good(self):
+        self.assertEqual([r['tag'] for _, r, _ in publish.planned(self.cfg, self.plan(), self.source())], ['v1.0.0'])
+
+    def test_refusals(self):
+        two = self.plan()
+        two['releases'].append({**two['releases'][0], 'tag': 'v0.9.0', 'rpm_file': 'app-0.9.0-1.x86_64.rpm'})
+        for plan, source, why in (
+                (self.plan(rpm_sha256='0' * 64), self.source(), 'a.rpm: its digest is not the plan'),
+                (self.plan(), self.source(full=False), 'is not a full release'),
+                (two, self.source(), 'more than 1 releases'),
+                (self.plan(rpm_file='app-1.0.0-1.x86_64.rpm/../x.rpm'), self.source(), 'rpm file name')):
+            with self.subTest(why=why):
+                assert_dies(self, why, publish.planned, self.cfg, plan, source)
+
+
 class LoadConfig(unittest.TestCase):
     """products.toml refusals: above all, a repo outside `owner`, which the apt redirects and xml:base assume."""
 

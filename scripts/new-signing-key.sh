@@ -19,7 +19,7 @@
 # 4. Pipes the armoured private key straight into
 #      gh secret set PACKAGES_SIGNING_KEY --env publish -R liberation-data/packages
 #    which reads it from stdin: it is never on a command line, in a file outside the temporary GNUPGHOME, or printed.
-#    Sets the variable PACKAGES_SIGNING_FINGERPRINT to the fingerprint the same way.
+#    Sets the REPOSITORY variable PACKAGES_SIGNING_FINGERPRINT (the index job has no environment) to the fingerprint.
 # 5. Writes the public key to keys/liberation-data.asc (commit it) and prints the fingerprint. Nothing else is printed
 #    about the key.
 #
@@ -104,13 +104,13 @@ unset pass1 pass2
 
 # The private key goes only to gh's stdin.
 g --armor --export-secret-keys "$fpr" | gh secret set PACKAGES_SIGNING_KEY --env "$env_name" -R "$repo" >/dev/null
-gh variable set PACKAGES_SIGNING_FINGERPRINT --env "$env_name" -R "$repo" --body "$fpr" >/dev/null
+gh variable set PACKAGES_SIGNING_FINGERPRINT -R "$repo" --body "$fpr" >/dev/null
 
 mkdir -p "$here/keys"
 (umask 022; gpg --batch --armor --export "$fpr" > "$pubkey")
 
 echo "Fingerprint: $fpr"
-echo "Set PACKAGES_SIGNING_KEY and PACKAGES_SIGNING_FINGERPRINT in $repo ($env_name)."
+echo "Set PACKAGES_SIGNING_KEY in $repo ($env_name) and PACKAGES_SIGNING_FINGERPRINT in $repo."
 echo "Backups (encrypted): $secret_out"
 echo "                     $revoke_out"
 echo "Public key: $pubkey (commit it)."

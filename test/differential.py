@@ -9,11 +9,11 @@ e2e.sh, whose output this compares with the records:
   relations, the Filename pool/<repo>/v<version>/<deb asset>, and no field but those, Maintainer and Description;
 - dnf: one package a record, its name, epoch, version, release, arch and location (<github>/<owner>/<packages_repo>/
   releases/download/<package>-v<version>/<file>: dnf5 shows it whole, xml:base and all; a dnf that shows only the href
-  must show exactly its href), and exactly the record's requires and provides.
+  must show exactly its href), and exactly the record's requires, provides, obsoletes and conflicts.
 
   differential.py --config test/products.toml --github URL --records RECORDS --apt APT-CACHE-SHOW [--dnf DNF-DUMP ...]
 A dnf dump is e2e.sh's: for each package, a line `== <name> <epoch> <version> <release> <arch> <location>`, then
-`-- requires` and `-- provides` each followed by repoquery's lines.
+`-- requires`, `-- provides`, `-- obsoletes` and `-- conflicts` each followed by repoquery's lines.
 """
 import argparse
 import json
@@ -22,7 +22,8 @@ import sys
 import tomllib
 
 APT_FREE = {'Maintainer', 'Description', 'Description-md5'}  # fixed text, not from the package
-RELATIONS = ('Pre-Depends', 'Depends', 'Recommends', 'Provides')
+DNF_RELATIONS = ('requires', 'provides', 'obsoletes', 'conflicts')
+RELATIONS = ('Pre-Depends', 'Depends', 'Recommends', 'Provides', 'Conflicts', 'Breaks', 'Replaces')
 
 
 def apt_expected(cfg, x):
@@ -52,14 +53,14 @@ def apt_stanzas(text):
 
 
 def dnf_packages(text):
-    """A dnf dump as {nevra line: {'requires': set, 'provides': set}}."""
+    """A dnf dump as {nevra line: {relation: set}}."""
     pkgs, cur, part = {}, None, None
     for line in text.splitlines():
         line = line.strip()
         if line.startswith('== '):
             cur, part = line[3:], None
-            pkgs[cur] = {'requires': set(), 'provides': set()}
-        elif line in ('-- requires', '-- provides'):
+            pkgs[cur] = {k: set() for k in DNF_RELATIONS}
+        elif line[3:] in DNF_RELATIONS and line.startswith('-- '):
             part = line[3:]
         elif line and cur and part:
             pkgs[cur][part].add(line)
@@ -72,7 +73,7 @@ def dnf_expected(cfg, github, x, whole):
     href = f'{cfg["packages_repo"]}/releases/download/{x["package"]}-v{x["version"]}/{file}'
     location = f'{github}/{cfg["owner"]}/{href}' if whole else href
     return (f'{r["name"]} {r["epoch"]} {r["version"]} {r["release"]} {r["arch"]} {location}',
-            {'requires': set(r['requires']), 'provides': set(r['provides'])})
+            {k: set(r[k]) for k in DNF_RELATIONS})
 
 
 def main():

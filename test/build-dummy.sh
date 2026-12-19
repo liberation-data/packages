@@ -2,13 +2,14 @@
 # Builds the dummy product's packages for test/e2e.sh, the way the real ones are laid out: the app under a folder of
 # /opt whose name has a space, and the installed-by-package marker in /usr/share/<package>/.
 #
-#   [PKG=name] [PREFIX=/opt/...] [DEPENDS=deb-relation REQUIRES=rpm-relation] \
+#   [PKG=name] [PREFIX=/opt/...] [DEPENDS=deb-relation REQUIRES=rpm-relation] [FORMER=name] \
 #     build-dummy.sh <release folder> <version> [--no-marker | --obsoletes | --latin1]
 # (--obsoletes: the .rpm obsoletes another package, which publish.py must refuse; --latin1: the .deb's description has
 # a byte that isn't UTF-8, which publish.py must skip) writes <release folder>/<PKG>-linux-amd64.deb and
 # <PKG>-linux-x86_64.rpm (PKG: ld-selftest). Each provides its line, <PKG>-<major>.<minor>, at its version, as a
 # product others depend on does; DEPENDS and REQUIRES make it depend on another (e.g. 'ld-selftest-1.0 (>= 1.0.1)' and
-# 'ld-selftest-1.0 >= 1.0.1'). Needs dpkg-deb and rpmbuild.
+# 'ld-selftest-1.0 >= 1.0.1'). FORMER names a former name of the package, as a rename does: the .deb Conflicts, Breaks and
+# Replaces it, the .rpm Obsoletes and Conflicts with it. Needs dpkg-deb and rpmbuild.
 set -euo pipefail
 out=${1:?usage: build-dummy.sh <release folder> <version> [--no-marker | --obsoletes | --latin1]}
 version=${2:?version}
@@ -43,6 +44,7 @@ Description: Package repository self-test
  A dummy package for the package repository's end-to-end test.
 CONTROL
 [ -z "${DEPENDS:-}" ] || printf 'Depends: %s\n' "$DEPENDS" >> "$root/DEBIAN/control"
+[ -z "${FORMER:-}" ] || printf 'Conflicts: %s\nBreaks: %s\nReplaces: %s\n' "$FORMER" "$FORMER" "$FORMER" >> "$root/DEBIAN/control"
 [ $latin1 = no ] || printf ' Caf\xe9.\n' >> "$root/DEBIAN/control"
 dpkg-deb --root-owner-group --build "$root" "$out/$pkg-linux-amd64.deb" >/dev/null
 
@@ -61,6 +63,7 @@ mkdir -p "$top/SPECS"
   echo "Provides: $line = %{version}-%{release}"
   [ -z "${REQUIRES:-}" ] || echo "Requires: $REQUIRES"
   [ $obsoletes = no ] || echo "Obsoletes: other-product"
+  [ -z "${FORMER:-}" ] || printf 'Obsoletes: %s\nConflicts: %s\n' "$FORMER" "$FORMER"
   echo "%description"
   echo "A dummy package for the package repository's end-to-end test."
   echo "%install"

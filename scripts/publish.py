@@ -146,6 +146,9 @@ def load_config(path):
     for q in products:
         if q['obsoletes'] & names:
             die(f'{path}: {q["package"]}: obsoletes names {sorted(q["obsoletes"] & names)}, a product of this repository')
+        # Two products obsoleting one name would each replace it: which one dnf installs is libsolv's choice, not ours.
+        if any(q['obsoletes'] & o['obsoletes'] for o in products if o is not q):
+            die(f'{path}: {q["package"]}: a former name in obsoletes is another product\'s too')
     return {'owner': owner, 'packages_repo': packages_repo, 'keep': keep, 'products': products,
             'name': name, 'slug': slug, 'url': url}
 

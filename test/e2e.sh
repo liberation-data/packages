@@ -13,6 +13,8 @@
 # - clean Fedora (dnf5), EL9 (dnf4) and Ubuntu clients install ld-selftest-app and get ld-selftest from the repository
 #   with it, refuse the release that needs a version not published, and read exactly the records sign-index
 #   checked (test/differential.py: apt-cache show, dnf repoquery);
+# - with ld-selftest's former name (ld-selftest-old) installed from a file, dnf upgrade replaces it with ld-selftest,
+#   while apt upgrade leaves it, and apt removes it only once ld-selftest is installed;
 # - spoiled records.json files are refused by sign-index;
 # - tampered or unsigned indexes and a tampered package are refused;
 # - the hosts' logs prove apt and dnf followed the redirects to the asset host;
@@ -280,7 +282,9 @@ check "neither client fetched a package from the index host itself" '! logged "^
 
 step "Publish v1.0.1, and ld-selftest-app 0.1.0 (needs ld-selftest-1.0 >= 1.0.1) and 0.2.0 (>= 1.0.9); upgrade; roll back"
 signed_before=$(sha256sum "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm")
-b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.1 1.0.1 >/dev/null
+b env FORMER=ld-selftest-old /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.1 1.0.1 >/dev/null
+# ld-selftest's former name, as kiln-studio is fornax-studio's: installed from a file, never from this repository
+b env PKG=ld-selftest-old PREFIX='/opt/LD Selftest Old' /src/test/build-dummy.sh /work/old 0.9.0 >/dev/null
 app() {  # app <version> <the ld-selftest-1.0 version it needs>: a release of the dependent product (its rpm also has a
   # rich requirement, as electron-builder's rpms do)
   b env PKG=ld-selftest-app PREFIX='/opt/LD Selftest App' DEPENDS="ld-selftest-1.0 (>= $2)" \
@@ -341,16 +345,23 @@ apt_setup() {  # apt_setup <container>: as for the Ubuntu client above
     && chmod 644 /etc/apt/keyrings/liberation-data.asc /etc/apt/sources.list.d/liberation-data.sources \
     && apt-get update -q"
 }
-# What dnf reads of each package in the repository: a line of its NEVRA and location, then its requires and provides.
+# What dnf reads of each package in the repository: a line of its NEVRA and location, then its relations.
 dnf_dump='q() { dnf -q --disablerepo="*" --enablerepo=liberation-data repoquery "$@" 2>/dev/null; }
   q --qf "%{name} %{epoch} %{version} %{release} %{arch} %{location}\n" | grep . | sort | while read -r line; do
     set -- $line; echo "== $line"
     echo "-- requires"; q --requires "$1-$3-$4.$5"; echo "-- provides"; q --provides "$1-$3-$4.$5"
+    echo "-- obsoletes"; q --obsoletes "$1-$3-$4.$5"; echo "-- conflicts"; q --conflicts "$1-$3-$4.$5"
   done'
 for c in F2 E9; do
   dnf_setup "${!c}" > "$work/setup-$c.log" 2>&1 || cat "$work/setup-$c.log"
   "$rt" exec "${!c}" dnf -y -q --disablerepo='*' --enablerepo=liberation-data makecache > /dev/null 2>&1 || true
   "$rt" exec "${!c}" bash -c "$dnf_dump" > "$work/dnf-$c.txt" 2>&1 || true
+  "$rt" cp "$work/old/ld-selftest-old-linux-x86_64.rpm" "${!c}:/root/old.rpm"
+  "$rt" exec "${!c}" rpm -i --nosignature /root/old.rpm > "$work/old-$c.log" 2>&1 || cat "$work/old-$c.log"
+  "$rt" exec "${!c}" dnf -y --disablerepo='*' --enablerepo=liberation-data upgrade > "$work/obsolete-$c.log" 2>&1 \
+    || tail -20 "$work/obsolete-$c.log"
+  check "$c: dnf upgrade replaces the installed former name, ld-selftest-old, with ld-selftest 1.0.1" \
+    '! "$rt" exec "${!c}" rpm -q ld-selftest-old >/dev/null && [ "$("$rt" exec "${!c}" rpm -q --qf "%{VERSION}" ld-selftest)" = 1.0.1 ]'
   "$rt" exec "${!c}" dnf -y --disablerepo='*' --enablerepo=liberation-data install ld-selftest-app-0.1.0 \
     > "$work/app-$c.log" 2>&1 && rc=0 || rc=$?
   [ "$rc" = 0 ] || tail -20 "$work/app-$c.log"
@@ -362,10 +373,18 @@ for c in F2 E9; do
 done
 apt_setup "$U2" > "$work/setup-U2.log" 2>&1 || cat "$work/setup-U2.log"
 "$rt" exec "$U2" apt-cache show ld-selftest ld-selftest-app > "$work/apt-U2.txt" 2>&1 || true
+"$rt" cp "$work/old/ld-selftest-old-linux-amd64.deb" "$U2:/root/old.deb"
+"$rt" exec "$U2" dpkg -i /root/old.deb > "$work/old-U2.log" 2>&1 || cat "$work/old-U2.log"
+deb_installed() { "$rt" exec "$U2" dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null | grep -q '^ii'; }
+"$rt" exec "$U2" bash -c "apt-get upgrade -y -q && apt-get full-upgrade -y -q" > "$work/obsolete-U2.log" 2>&1 \
+  || tail -20 "$work/obsolete-U2.log"
+check "U2: apt upgrade and full-upgrade leave the former name, ld-selftest-old, and install nothing in its place" \
+  'deb_installed ld-selftest-old && ! deb_installed ld-selftest'
 "$rt" exec "$U2" apt-get install -y -q ld-selftest-app=0.1.0 > "$work/app-U2.log" 2>&1 && rc=0 || rc=$?
 [ "$rc" = 0 ] || tail -20 "$work/app-U2.log"
 check "U2: apt-get install ld-selftest-app 0.1.0 pulls in ld-selftest 1.0.1 from the repository" \
   '[ "$rc" = 0 ] && [ "$("$rt" exec "$U2" dpkg-query -W -f="\${Version}" ld-selftest ld-selftest-app)" = "1.0.10.1.0" ]'
+check "U2: installing ld-selftest removes its former name, ld-selftest-old" '! deb_installed ld-selftest-old'
 refused "U2: apt refuses ld-selftest-app 0.2.0, whose ld-selftest-1.0 (>= 1.0.9) isn't published" \
   'ld-selftest-1.0 \(>= 1\.0\.9\)' "$rt" exec "$U2" bash -c "apt-get install -y -q ld-selftest-app=0.2.0 2>&1"
 python3 -I "$src/test/differential.py" --config "$src/test/products.toml" --github "$github" --records "$work/site-2.records" \

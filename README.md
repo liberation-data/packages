@@ -82,7 +82,9 @@ product in [`products.toml`](products.toml):
 3. Check each package's name, version and architecture, and the [installed-by-package marker](#installed-by-package-packaged-apps-dont-update-themselves).
    An `.rpm` may not obsolete any other package: dnf would install it in place of that package on every machine with
    this repository, including machines that never installed this product. The one exception is a product's former
-   names, which `products.toml` lists for it (`obsoletes`: a rename, such as fornax-studio's from kiln-studio).
+   names, which `products.toml` lists for it (`obsoletes`: a rename, such as fornax-studio's from kiln-studio). Where
+   the old package is installed, `dnf upgrade` replaces it with the new one; `apt upgrade` installs no new package, so
+   apt removes the old one only when the new one is installed (`apt install fornax-studio`).
 4. Sign each new `.rpm` once (a signed copy already attached is checked and reused, never signed again).
 5. Read each package's record (name, version, size, digest, dependencies), check every record, then write the indexes
    from the checked records and sign them.
@@ -375,10 +377,12 @@ no secret key. Spoiled plans must be refused by the step that reads them (`sign-
 the site (applying the built `_redirects`), github.com and GitHub's asset host. Then Fedora and Ubuntu clients:
 - add the repository as above;
 - install, upgrade and roll back;
+- with `ld-selftest`'s former name installed from a file: replace it on `dnf upgrade` (dnf5 and dnf4), keep it on
+  `apt upgrade`, and remove it on `apt install` of the new name;
 - on clean Fedora (dnf5), EL9 (AlmaLinux, dnf4) and Ubuntu clients, install `ld-selftest-app` and get `ld-selftest`
   from the repository with it, and refuse the release that needs a version not published;
 - read exactly the records `sign-index` checked: `apt-cache show` and `dnf repoquery` (name, epoch, version, release,
-  arch, location, requires, provides), compared by `test/differential.py`;
+  arch, location, requires, provides, obsoletes, conflicts), compared by `test/differential.py`;
 - refuse tampered and unsigned indexes, and a tampered package.
 
 The hosts' logs must show apt and dnf following the redirects to the asset host. All three run on every pull request

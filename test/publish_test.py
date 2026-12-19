@@ -336,6 +336,8 @@ class LoadConfig(unittest.TestCase):
                 (self.good + 'obsoletes = ["Old App"]\n', 'obsoletes must be'),
                 (self.good + 'obsoletes = ["app2"]\n' + self.product.replace('"app"', '"app2"').replace('o/app', 'o/app2'),
                  'a product of this repository'),
+                (self.good + 'obsoletes = ["old"]\n' + self.product.replace('"app"', '"app2"').replace('o/app', 'o/app2')
+                 + 'obsoletes = ["old"]\n', "another product's too"),
                 (twice, 'listed once'),
                 (self.good.replace('[site]', '[place]'), 'needs a [site] table'),
                 (self.good.replace('slug = "example"', 'slug = "../x"'), 'site.slug'),

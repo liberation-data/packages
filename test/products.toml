@@ -15,6 +15,7 @@ repo = "liberation-data/selftest"
 deb_asset = "ld-selftest-linux-amd64.deb"
 rpm_asset = "ld-selftest-linux-x86_64.rpm"
 exclude = ["v0.8.0"]
+obsoletes = ["ld-selftest-old"]   # its former name: test/e2e.sh installs ld-selftest-old, then upgrades
 
 [[product]]
 package = "ld-selftest-app"

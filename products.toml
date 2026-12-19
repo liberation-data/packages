@@ -9,8 +9,10 @@
 # - deb_asset, rpm_asset: the release assets' names, exactly.
 # - exclude:   tags never to publish (a pulled release). The releases themselves are left as they are.
 # - obsoletes: the product's former package names, exactly (a rename): the .rpm may obsolete them and the .deb name them
-#              in Conflicts, Breaks and Replaces, unversioned, so the new package replaces the old one where it was
-#              installed. Nothing else: a package here otherwise obsoletes, conflicts with and replaces only itself.
+#              in Conflicts, Breaks and Replaces, unversioned. Nothing else: a package here otherwise obsoletes,
+#              conflicts with and replaces only itself. A former name is no product's, and only one product's former
+#              name. dnf upgrade then replaces an installed old package with the new one. apt upgrade does not (it
+#              installs no new package): apt removes the old one only when the new one is installed.
 
 owner = "liberation-data"
 packages_repo = "packages"   # this repository: signed .rpm files are attached to its releases, <package>-v<version>
@@ -31,7 +33,8 @@ deb_asset = "fornax-studio-linux-amd64.deb"
 rpm_asset = "fornax-studio-linux-x86_64.rpm"
 exclude = []
 # Renamed from Kiln Studio: fornax-studio v0.1.0 to v0.2.x released kiln-studio .rpm and .deb files, which some
-# machines installed from GitHub. Without this, dnf and apt would leave kiln-studio installed beside fornax-studio.
+# machines installed from GitHub. With this, dnf upgrade replaces kiln-studio with fornax-studio, and apt install
+# fornax-studio removes kiln-studio; without it, both would leave kiln-studio installed beside fornax-studio.
 obsoletes = ["kiln-studio"]
 
 [[product]]

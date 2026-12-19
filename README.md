@@ -161,12 +161,15 @@ package here provides are its own (above). So:
   `fornax4j-0.4 >= 0.4.6`, the package of fornax4j's 0.4 line. Never a file the other product installs.
 - **deb Depends, Pre-Depends and Recommends** are package names only, each `name [(op version)]`, alternatives with
   ` | `; apt has no file dependencies. No architecture qualifier but `:any`, no `[arch]` restriction.
-- **A dependency on this repository's packages is met by what is served with it.** A dependency naming a product's
-  package (or the line a product not named for one provides, `kit-0.4`) must be met by a release published in the
-  same run, every alternative that names one: so the client never finds it elsewhere, or not at all. Only two forms,
-  which apt and dnf read alike for `vX.Y.Z` releases: the bare name, and `name >= X.Y.Z` (`(>= X.Y.Z)` in a `.deb`).
-  `=`, `>`, `<` and versions with a release or epoch are refused there, since rpm ignores a release the requirement
-  leaves out and dpkg does not. `check` drops a release whose dependency won't be met, and then any release that
+- **A dependency on this repository's packages is met by what is served with it.** A dependency (deb Recommends too,
+  which apt installs by default) naming a product's package (or the line a product not named for one provides,
+  `kit-0.4`, or a line product's base or another line of it, `fornax4j` or `fornax4j-0.5` beside `fornax4j-0.4`) must be
+  met by a release published in the same run, every alternative that names one: so the client never finds it
+  elsewhere, or not at all. Only two forms, which apt and dnf read alike for `vX.Y.Z` releases: the bare name, and
+  `name >= X.Y.Z` (`(>= X.Y.Z)` in a `.deb`). `=`, `>`, `<`, versions with a release or epoch and a deb `:any` are
+  refused there, since rpm ignores a release the requirement leaves out and dpkg does not, and apt meets `:any` only from
+  a `Multi-Arch: allowed` package. An rpm's arch-qualified name (`kit(x86-64)`) is met only by a record providing it, and
+  a `.deb` whose revision dpkg sorts below its version (`0.4.6-~1`) does not meet `>= 0.4.6`. `check` drops a release whose dependency won't be met, and then any release that
   depended on it, with a warning (a dispatched one fails the run); `sign-index` refuses to sign such records.
 
 **Lines.** A product built in compatible lines, installed side by side, is one package per line: `fornax4j-0.4` takes

@@ -840,6 +840,8 @@ class Lines(unittest.TestCase):
                 (h + e('fx', 'v0.*') + e('fx2', 'v0.4.*'), 'their tags could match the same release'),
                 (h + e('fx-0.4', 'v0.4.*') + e('fx2', 'v0.4.*'), 'their tags could match the same release'),
                 (h + e('fx', None) + e('fx2', 'v1.*'), 'their tags could match the same release'),
+                # GitHub's repository names are case-insensitive: o/FX is o/fx.
+                (h + e('fx', 'v0.*') + e('fx2', 'v0.4.*', repo='o/FX'), 'their tags could match the same release'),
                 (h + e('fx-0.4', 'v0.4.*') + e('fx', 'v1.*', repo='o/other'), 'a line of it'),
                 (h + e('fx-0.4', 'v0.4.*') + e('app', repo='o/app', extra='obsoletes = ["fx"]\n'), 'a product of this'),
                 (h + e('fx-0.4', 'v0.4.*') + e('app', repo='o/app', extra='obsoletes = ["fx-0.3"]\n'), 'obsoletes must be'),
@@ -983,7 +985,8 @@ class Dependencies(unittest.TestCase):
     def test_met(self):
         self.assertEqual(self.unmet(record(), self.kit), {})          # kit-0.4 >= 0.4.6, the kit line's provide
         for key, value in (('rpm.requires', ['kit', 'kit-0.4', 'kit(x86-64) >= 0.4.0', '(kit-0.4 >= 0.4.6 or other)']),
-                           ('deb.Depends', ['kit', 'kit-0.4 (>= 0.4.6)', 'kit:any (>= 0.4.0)', 'libc6 (<< 9)'])):
+                           ('deb.Depends', ['kit', 'kit-0.4 (>= 0.4.6)', 'libc6 (<< 9)']),
+                           ('deb.Recommends', ['kit-0.4 (>= 0.4.6)'])):
             with self.subTest(value=value):
                 self.assertEqual(self.unmet(record(**{key: value}), self.kit), {})
 
@@ -1000,6 +1003,19 @@ class Dependencies(unittest.TestCase):
                 ((record(**{'rpm.requires': ['kit-0.4 >= 0.4.6-1']}), self.kit), 'rpm', 'only "name" or'),
                 ((record(**{'rpm.requires': [], 'deb.Depends': ['kit-0.4 (<< 0.5.0)']}), self.kit), 'deb', 'only "name"'),
                 ((record(**{'rpm.requires': [], 'deb.Pre-Depends': ['kit (>= 0.4.7)']}), self.kit), 'deb', r'kit \(>= 0.4.7\)'),
+                # apt installs Recommends by default, from wherever it finds them.
+                ((record(**{'rpm.requires': [], 'deb.Recommends': ['kit (>= 0.4.7)']}), self.kit), 'deb', r'kit \(>= 0.4.7\)'),
+                # kit:any needs a Multi-Arch: allowed kit, which apt otherwise refuses.
+                ((record(**{'rpm.requires': [], 'deb.Depends': ['kit:any (>= 0.4.0)']}), self.kit), 'deb', 'only "name"'),
+                # dnf looks for a provider of kit-0.4(other) exactly; no record here provides it, only kit-0.4.
+                ((record(**{'rpm.requires': ['kit-0.4(other) >= 0.4.6']}), self.kit), 'rpm', r'kit-0.4\(other\)'),
+                ((record(**{'rpm.requires': ['kit-0.4(x86-64)']}), {**self.kit, 'rpm': {**self.kit['rpm'], 'arch': 'noarch',
+                  'provides': ['kit = 0.4.6-1', 'kit-0.4 = 0.4.6-1']}}), 'rpm', r'kit-0.4\(x86-64\)'),
+                # dpkg sorts 0.4.6-~1 (and 0.4.6-0~1) below 0.4.6, so apt finds no kit-0.4 >= 0.4.6 there.
+                ((record(**{'rpm.requires': []}), {**self.kit, 'deb': {**self.kit['deb'], 'Version': '0.4.6-~1',
+                  'Provides': ['kit-0.4 (= 0.4.6-~1)']}}), 'deb', r'kit-0.4 \(>= 0.4.6\)'),
+                ((record(**{'rpm.requires': [], 'deb.Depends': ['kit (>= 0.4.6)']}),
+                  {**self.kit, 'deb': {**self.kit['deb'], 'Version': '0.4.6-0~1'}}), 'deb', r'kit \(>= 0.4.6\)'),
                 # An unversioned .deb Provides meets only an unversioned dependency, as apt has it.
                 ((record(**{'rpm.requires': []}), {**self.kit, 'deb': {**self.kit['deb'], 'Provides': ['kit-0.4']}}),
                  'deb', 'kit-0.4 \\(>= 0.4.6\\)')):
@@ -1015,8 +1031,15 @@ class Dependencies(unittest.TestCase):
         app = record(**{'rpm.requires': ['kit-0.4 >= 0.4.6'], 'deb.Depends': ['kit-0.4 (>= 0.4.6)']})
         self.assertEqual(self.unmet(app, kit, cfg=cfg), {})
         self.assertEqual(list(self.unmet(record(**{'rpm.requires': ['kit-0.4 >= 0.4.7']}), kit, cfg=cfg)), [('app', '1.0.0')])
-        # kit is not this repository's name here (only kit-0.4 is), so a dependency on it is the distribution's.
-        self.assertEqual(self.unmet(record(**{'rpm.requires': ['kit >= 9.0.0'], 'deb.Depends': []}), kit, cfg=cfg), {})
+        # kit, a line's base, and kit-0.5, another line of it, are this repository's names: load_config keeps them
+        # from any other product, so only another repository could provide them.
+        for dep in ('kit >= 0.4.0', 'kit-0.5'):
+            with self.subTest(dep=dep):
+                self.assertEqual(list(self.unmet(record(**{'rpm.requires': [dep], 'deb.Depends': []}), kit, cfg=cfg)),
+                                 [('app', '1.0.0')])
+        # A deb revision that dpkg sorts above the bare version meets >= it.
+        rev = {**kit, 'deb': {**kit['deb'], 'Version': '0.4.6-0.1'}}
+        self.assertEqual(self.unmet(app, rev, cfg=cfg), {})
 
     def test_the_check_step_drops_until_every_dependency_is_met(self):
         # app needs kit-0.4 >= 0.4.6; kit 0.4.6 needs lib, which isn't served: kit goes, then app with it.

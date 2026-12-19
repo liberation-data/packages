@@ -154,7 +154,7 @@ def load_config(path):
         # Two entries of one repo (one per line) must never both claim a release: a tag one's tags match, the other's
         # never do. With tags only vX.* or vX.Y.*, that is exact: neither prefix is the other's.
         for q in products:
-            if q['repo'] == repo and q['tags'][:len(prefix)] == prefix[:len(q['tags'])]:
+            if q['repo'].lower() == repo.lower() and q['tags'][:len(prefix)] == prefix[:len(q['tags'])]:
                 die(f'{path}: {pkg}: {repo} is also {q["package"]}\'s, and their tags could match the same release: '
                     f'give each its own line (tags = "vX.Y.*")')
         seen.add(pkg)
@@ -832,37 +832,48 @@ REQ_VERSION = re.compile(r'(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)')
 
 
 def ours(cfg, name):
-    """Whether a dependency on `name` is on this repository's packages: a product's own name, or the line
-    (<package>-X.Y) a product not named for a line provides."""
+    """Whether a dependency on `name` (an rpm's arch-qualified name(x86-64) too) is on this repository's packages: a
+    product's own name, the line (<package>-X.Y) a product not named for a line provides, or a line product's base or
+    another line of it (kit or kit-0.5 beside kit-0.4), which load_config keeps from every other product."""
+    name = name.split('(')[0].removesuffix(':any')
+    bases = {m['base'] for m in map(LINE.match, (p['package'] for p in cfg['products'])) if m}
     line = LINE.match(name)
-    return any(name == p['package'] or (line and line['base'] == p['package'] and not LINE.match(p['package']))
-               for p in cfg['products'])
+    return name in bases or bool(line and line['base'] in bases) or any(
+        name == p['package'] or (line and line['base'] == p['package'] and not LINE.match(p['package']))
+        for p in cfg['products'])
 
 
 def rpm_alternatives(d):
-    """A Requires entry as its alternatives, each (name, op, version): a rich (a or b) has several."""
+    """A Requires entry as its alternatives, each (name, op, version): a rich (a or b) has several. The name is whole,
+    as dnf matches it: kit(x86-64) is met only by a provide of kit(x86-64)."""
     parts = d[1:-1].split(' or ') if RPM_RICH.fullmatch(d) else [d]
-    return [(m['name'].split('(')[0], m['op'], m['evr']) for m in map(RPM_DEP.fullmatch, parts) if m]
+    return [(m['name'], m['op'], m['evr']) for m in map(RPM_DEP.fullmatch, parts) if m]
 
 
 def deb_alternatives(clause):
-    return [(m['name'], m['op'], m['ver']) for m in map(DEB_ALT.fullmatch, clause.split(' | ')) if m]
+    """A Depends clause as its alternatives, each (name, op, version); an :any qualifier stays on the name, which apt
+    meets only from a Multi-Arch: allowed package (none here declares it), so it is never met here."""
+    return [(m['name'] + (m['any'] or ''), m['op'], m['ver']) for m in map(DEB_ALT.fullmatch, clause.split(' | ')) if m]
 
 
 def provided(records, kind):
-    """What the records provide for `kind` (rpm or deb): {name: [versions]}, a version None for an unversioned
-    .deb Provides, which apt takes for no versioned requirement."""
+    """What the records provide for `kind` (rpm or deb): {name: [versions]}, each version (X, Y, Z, 0), or (X, Y, Z, -1)
+    for a .deb whose revision dpkg sorts below the bare X.Y.Z (0.4.6-~1, 0.4.6-0~1): apt finds no >= X.Y.Z there, though
+    rpm, which ignores a release the requirement leaves out, would. None for an unversioned .deb Provides, which apt
+    takes for no versioned requirement."""
     have = {}
     for x in records:
+        v = tuple(int(n) for n in x['version'].split('.'))
         if kind == 'rpm':
-            names = {x['rpm']['name']} | {RPM_DEP.fullmatch(d)['name'].split('(')[0] for d in x['rpm']['provides']}
-            for n in names:
-                have.setdefault(n, []).append(x['version'])
+            for n in {x['rpm']['name']} | {RPM_DEP.fullmatch(d)['name'] for d in x['rpm']['provides']}:
+                have.setdefault(n, []).append(v + (0,))
         else:
-            have.setdefault(x['deb']['Package'], []).append(x['version'])
+            rev = x['deb']['Version'][len(x['version']) + 1:]
+            v += (-1,) if re.match(r'0*~', rev) else (0,)
+            have.setdefault(x['deb']['Package'], []).append(v)
             for c in x['deb']['Provides']:
                 m = DEB_ALT.fullmatch(c)
-                have.setdefault(m['name'], []).append(x['version'] if m['ver'] else None)
+                have.setdefault(m['name'], []).append(v if m['ver'] else None)
     return have
 
 
@@ -876,18 +887,18 @@ def unmet_dependencies(cfg, records):
         for name, op, ver in alternatives:
             if not ours(cfg, name):
                 continue
-            if op not in (None, '>=') or (op and not REQ_VERSION.fullmatch(ver)):
+            if op not in (None, '>=') or (op and not REQ_VERSION.fullmatch(ver)) or name.endswith(':any'):
                 return f'it depends on {d!r}; on this repository\'s packages only "name" or "name >= X.Y.Z"'
-            want = op and tuple(int(v) for v in ver.split('.'))
-            if not any(v and (not want or tuple(int(n) for n in v.split('.')) >= want) or (v is None and not want)
-                       for v in have[kind].get(name, [])):
+            want = op and tuple(int(v) for v in ver.split('.')) + (0,)
+            if not any(v and (not want or v >= want) or (v is None and not want) for v in have[kind].get(name, [])):
                 return f'it depends on {d!r}, which no release published with it provides'
         return None
 
     unmet = {}
     for x in records:
         found = ([why('rpm', d, rpm_alternatives(d)) for d in x['rpm']['requires']]
-                 + [why('deb', c, deb_alternatives(c)) for k in ('Pre-Depends', 'Depends') for c in x['deb'][k]])
+                 + [why('deb', c, deb_alternatives(c)) for k in ('Pre-Depends', 'Depends', 'Recommends')
+                    for c in x['deb'][k]])
         reasons = [r for r in found if r]
         if reasons:
             unmet[(x['package'], x['version'])] = reasons[0]

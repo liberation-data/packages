@@ -77,14 +77,17 @@ own signature.
 
 **Publishing.** `.github/workflows/publish.yml` → `scripts/publish.py`. Every run rebuilds the indexes for **every**
 product in [`products.toml`](products.toml):
-1. Find the product's newest three full releases (`vX.Y.Z`, not drafts or pre-releases, not `exclude`d).
+1. Find the product's newest three full releases (`vX.Y.Z` of its `tags`, not drafts or pre-releases, not `exclude`d,
+   its `gate` passed: **Gates**, below).
 2. Download each release's `.deb` and `.rpm` and check them against the digests GitHub gives.
 3. Check each package's name, version and architecture, and the [installed-by-package marker](#installed-by-package-packaged-apps-dont-update-themselves).
    An `.rpm` may not obsolete any other package: dnf would install it in place of that package on every machine with
    this repository, including machines that never installed this product. The one exception is a product's former
    names, which `products.toml` lists for it (`obsoletes`: a rename, such as fornax-studio's from kiln-studio). Where
    the old package is installed, `dnf upgrade` replaces it with the new one; `apt upgrade` installs no new package, so
-   apt removes the old one only when the new one is installed (`apt install fornax-studio`).
+   apt removes the old one only when the new one is installed (`apt install fornax-studio`). Then leave out each
+   release whose dependency on this repository's packages the releases published with it don't meet (**Dependencies**,
+   below).
 4. Sign each new `.rpm` once (a signed copy already attached is checked and reused, never signed again).
 5. Read each package's record (name, version, size, digest, dependencies), check every record, then write the indexes
    from the checked records and sign them.
@@ -109,9 +112,10 @@ keyed jobs trust the plan only for that choice:
 - `sign-index` loads `records.json` strictly (a key twice, a key it doesn't know, a missing one, a number that isn't a
   whole number, are each refused), holds every record to policy, checks it with GitHub, and only then **writes every
   file of the site itself**, from the checked values alone, in an empty folder, and signs it. The policy:
-  - a product `products.toml` lists, from its repository; a full `vX.Y.Z` release, not excluded, at most `keep` a
-    product, each once; its `.deb` the release's asset and its signed `.rpm` this repository's, by sha256 and size as
-    GitHub gives them;
+  - a product `products.toml` lists, from its repository; a full `vX.Y.Z` release, one of the product's `tags`, not
+    excluded, at most `keep` a product, each once; its `.deb` the release's asset and its signed `.rpm` this
+    repository's, by sha256 and size as GitHub gives them; its `gate`, if it has one, passed (below), as GitHub says
+    when `sign-index` asks;
   - the package named for the product, at the tag's version (a `.deb` may add a `-revision`), epoch 0, arch `x86_64`
     or `noarch` (rpm) and `amd64` or `all` (deb);
   - every string in a narrow charset: `[A-Za-z0-9._+~:-]` for names and versions, and for relations those and
@@ -119,10 +123,11 @@ keyed jobs trust the plan only for that choice:
     `&"'`. The writers escape every value even so;
   - no Obsoletes, Conflicts, Breaks or Replaces, each of which acts on packages a machine got elsewhere, except the
     product's former names from `products.toml`, exactly and unversioned;
-  - Provides only the package's own name, its arch-qualified name (`name(x86-64)`, which rpm adds) and its line's name
-    (`fornax4j-0.4` for any `fornax4j 0.4.x`), at the package's own version (an rpm's always with `= version`:
-    rpm takes an unversioned provide as meeting any version); so no file path, soname or other package;
-  - dependencies as below.
+  - Provides only the package's own name, its arch-qualified name (`name(x86-64)`, which rpm adds) and, for a package
+    not named for a line, its line's name (`kit-0.4` for any `kit 0.4.x`), at the package's own version (an rpm's
+    always with `= version`: rpm takes an unversioned provide as meeting any version); so no file path, soname or other
+    package;
+  - dependencies as below, and each dependency on this repository's packages met by a record signed with it.
 
   No text from a package reaches an index but those values: descriptions and the maintainer are fixed text made from
   `products.toml`. The indexes are `rpm/repodata/primary.xml.gz`, `filelists.xml.gz` and `other.xml.gz` (named by
@@ -149,18 +154,44 @@ package here provides are its own (above). So:
 - **rpm Requires** may name a package, a soname or capability (`libc.so.6()(64bit)`, `rtld(GNU_HASH)`), or a file the
   distribution's own repositories provide, which is only the shells and env rpm adds itself (`/bin/sh`, `/bin/bash`,
   `/usr/bin/sh`, `/usr/bin/bash`, `/usr/bin/env`), each as `name [op version]` in the charset, or alternatives of
-  those as rpm writes them, `(libXtst or libXtst6)` (no `and`, `if` or `with`, and no paths in them). Any other path
+  those as rpm writes them, `(libXtst or libXtst6)` (no `and`, `if`, `unless` or `with`, and no paths in them). Any other path
   is refused: it could be a file one of this repository's products installs, and those install commands outside their
   prefix too. A release whose rpm needs another is skipped with a warning by `check`.
 - **A dependency on another repository.** If no release here provides a required name at the required version, an
   enabled repository elsewhere could; the client takes whichever it finds. Name dependencies that only this
   repository's products provide (`fornax4j-0.4`).
 - **A dependency between products names the package**, with a version where it needs one: worlds'
-  `fornax4j-0.4 >= 0.4.6`, which `fornax4j` 0.4.x provides as its line's name. Never a file the other product installs.
+  `fornax4j-0.4 >= 0.4.6`, the package of fornax4j's 0.4 line. Never a file the other product installs.
+- **Weak dependencies reach no index**: the records carry no rpm Recommends, Suggests, Supplements or Enhances and no
+  deb Suggests or Enhances, so neither client sees them.
 - **deb Depends, Pre-Depends and Recommends** are package names only, each `name [(op version)]`, alternatives with
   ` | `; apt has no file dependencies. No architecture qualifier but `:any`, no `[arch]` restriction.
-- A dependency on a version this repository doesn't publish is not checked here: the client refuses to install the
-  package that has it (`test/e2e.sh` shows both clients doing so).
+- **A dependency on this repository's packages is met by what is served with it.** A dependency (deb Recommends too,
+  which apt installs by default) naming a product's package (or the line a product not named for one provides,
+  `kit-0.4`, or a line product's base or another line of it, `fornax4j` or `fornax4j-0.5` beside `fornax4j-0.4`) must be
+  met by a release published in the same run, every alternative that names one: so the client never finds it
+  elsewhere, or not at all. Only two forms, which apt and dnf read alike for `vX.Y.Z` releases: the bare name, and
+  `name >= X.Y.Z` (`(>= X.Y.Z)` in a `.deb`). `=`, `>`, `<`, versions with a release or epoch and a deb `:any` are
+  refused there, since rpm ignores a release the requirement leaves out and dpkg does not, and apt meets `:any` only from
+  a `Multi-Arch: allowed` package. An rpm's arch-qualified name (`kit(x86-64)`) is met only by a record providing it, and
+  a `.deb` whose revision dpkg sorts below its version (`0.4.6-~1`) does not meet `>= 0.4.6`. A dependency (any field,
+  any alternative) on a product's former name (`kiln-studio`), or a line of one, is refused too: no package here
+  provides it, so only another repository could. `check` drops a release whose dependency won't be met, and then any release that
+  depended on it, with a warning (a dispatched one fails the run); `sign-index` refuses to sign such records.
+
+**Lines.** A product built in compatible lines, installed side by side, is one package per line: `fornax4j-0.4` takes
+fornax4j's `v0.4.*` releases, and `fornax4j-0.5` would be another entry, with its own `keep`. A package name's one dot
+is its line (`-<major>.<minor>`), and its `tags` must be that line's. One repository may be listed once a line, as long
+as no release could match two entries' `tags` (`v0.*` and `v0.4.*` could, and are refused). A former name has no dot,
+so it is never a line, and a product may not share its name with a line's base (`fornax4j` beside `fornax4j-0.4`):
+that would give two packages providing one name. Apps depend on the line, `fornax4j-0.4 >= 0.4.6`.
+
+**Gates.** A product's `gate` lists commit statuses (`downstream/worlds-voice`) that must each be `success` on the
+release's commit, the latest of each context, before the release is published: another project's tests, run against the
+release candidate, vouch for it. `check` reads them from GitHub (the tag, followed to its commit, and the commit's
+combined status) and skips a release whose gate hasn't passed, loudly, so the releases before it stay served; a
+dispatch that names it fails. `sign-rpms`, `index` and `sign-index` each read the statuses again, so a plan can't skip
+the gate. Whoever can write statuses on the product's repository can open its gate.
 
 **What the split doesn't cover, on purpose.** The trust boundary is the key, not every parser:
 - The plan still chooses which releases pass. A check job taken over through a crafted package could name another
@@ -235,7 +266,9 @@ everything, for instance after a change to `products.toml`.
 The indexes drop it, and the release itself is left alone.
 
 **Adding a product:** add a `[[product]]` to `products.toml` with its package name, repository and asset names. Its
-packages need the marker below.
+packages need the marker below. **A new line** of a product in lines is a new `[[product]]`, named for the line, with
+its `tags` (and the old line's `gate`, if it has one); its packages are named for the line too, and so is the marker's
+folder, `/usr/share/fornax4j-0.5/installed-by-package`.
 
 ## Installed-by-package: packaged apps don't update themselves
 
@@ -369,7 +402,7 @@ test/signing-key-test.sh <empty folder>   # the key script, with a stub gh and a
 python3 -I test/publish_test.py           # publish.py's checks and release choice, no tools needed
 ```
 
-**`test/e2e.sh`** builds dummy releases of two products in a container with the publish runner's tools (one,
+**`test/e2e.sh`** builds dummy releases of four products in a container with the publish runner's tools (one,
 `ld-selftest-app`, depends on the other's line, `ld-selftest-1.0 >= 1.0.1`), signs them with a throwaway key, and
 publishes them with `scripts/publish.py`'s four steps, as the workflow runs them: `check` and `index` in a keyring with
 no secret key. Spoiled plans must be refused by the step that reads them (`sign-rpms` or `index`), and spoiled
@@ -380,7 +413,11 @@ the site (applying the built `_redirects`), github.com and GitHub's asset host. 
 - with `ld-selftest`'s former name installed from a file: replace it on `dnf upgrade` (dnf5 and dnf4), keep it on
   `apt upgrade`, and remove it on `apt install` of the new name;
 - on clean Fedora (dnf5), EL9 (AlmaLinux, dnf4) and Ubuntu clients, install `ld-selftest-app` and get `ld-selftest`
-  from the repository with it, and refuse the release that needs a version not published;
+  from the repository with it (its release that needs a version not published is never published);
+- one repository's releases split between two lines' packages (`ld-line-1.0`, `ld-line-2.0`), the first behind a
+  gate of two commit statuses: a release with one failed or missing is skipped, a dispatch of it fails, and once the
+  statuses pass it is published, and with it the other line's release that needed it; dnf and apt then install
+  `ld-line-2.0` with `ld-line-1.0`;
 - read exactly the records `sign-index` checked: `apt-cache show` and `dnf repoquery` (name, epoch, version, release,
   arch, location, requires, provides, obsoletes, conflicts), compared by `test/differential.py`;
 - refuse tampered and unsigned indexes, and a tampered package.

@@ -11,8 +11,10 @@
 #   and its asset host, over HTTPS with a test CA;
 # - a Fedora client and an Ubuntu client add the repository as the README says, install, upgrade and roll back;
 # - clean Fedora (dnf5), EL9 (dnf4) and Ubuntu clients install ld-selftest-app and get ld-selftest from the repository
-#   with it, refuse the release that needs a version not published, and read exactly the records sign-index
-#   checked (test/differential.py: apt-cache show, dnf repoquery);
+#   with it, and read exactly the records sign-index checked (test/differential.py: apt-cache show, dnf repoquery);
+#   the release that needs a version not published is not published;
+# - one repository's releases split between two lines' packages (ld-line-1.0, ld-line-2.0), behind a gate of commit
+#   statuses, each line's dependencies met by what is served with it;
 # - with ld-selftest's former name (ld-selftest-old) installed from a file, dnf upgrade replaces it with ld-selftest,
 #   while apt upgrade leaves it, and apt removes it only once ld-selftest is installed;
 # - spoiled records.json files are refused by sign-index;
@@ -280,7 +282,7 @@ check "neither client fetched a package from the index host itself" '! logged "^
 
 # --- upgrade and rollback -----------------------------------------------------------------------------------------
 
-step "Publish v1.0.1, and ld-selftest-app 0.1.0 (needs ld-selftest-1.0 >= 1.0.1) and 0.2.0 (>= 1.0.9); upgrade; roll back"
+step "Publish v1.0.1, and ld-selftest-app 0.1.0 (needs ld-selftest-1.0 >= 1.0.1) and 0.2.0 (>= 1.0.9, never published); upgrade; roll back"
 signed_before=$(sha256sum "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm")
 b env FORMER=ld-selftest-old /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.1 1.0.1 >/dev/null
 # ld-selftest's former name, as kiln-studio is fornax-studio's: installed from a file, never from this repository
@@ -296,7 +298,9 @@ app 0.2.0 1.0.9
 publish site-2 --require ld-selftest=liberation-data/selftest@v1.0.1 > "$work/publish-2.log" 2>&1 \
   || { cat "$work/publish-2.log"; failed "publish v1.0.1"; exit 1; }
 check "v1.0.1 and v1.0.0 are published" '[ "$(versions "$work/site-2/packages.json")" = "1.0.1 1.0.0" ]'
-check "ld-selftest-app 0.2.0 and 0.1.0 are published" '[ "$(versions "$work/site-2/packages.json" ld-selftest-app)" = "0.2.0 0.1.0" ]'
+check "ld-selftest-app 0.1.0 is published" '[ "$(versions "$work/site-2/packages.json" ld-selftest-app)" = "0.1.0" ]'
+check "ld-selftest-app 0.2.0 is not, as no ld-selftest-1.0 >= 1.0.9 is published with it" \
+  'grep -q "selftest-app v0.2.0: it depends on .ld-selftest-1.0 >= 1.0.9., which no release published with it provides: not published" "$work/publish-2.log"'
 check "v1.0.0's signed rpm is reused, not signed again" '[ "$(sha256sum "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm")" = "$signed_before" ] && grep -q "v1.0.0: signed rpm already on" "$work/publish-2.log"'
 ln -sfn site-2 "$work/site"
 
@@ -361,9 +365,6 @@ for c in F2 E9; do
   [ "$rc" = 0 ] || tail -20 "$work/app-$c.log"
   check "$c: dnf install ld-selftest-app 0.1.0 pulls in ld-selftest 1.0.1 from the repository" \
     '[ "$rc" = 0 ] && [ "$("$rt" exec "${!c}" rpm -q --qf "%{VERSION}" ld-selftest ld-selftest-app)" = "1.0.10.1.0" ]'
-  refused "$c: dnf refuses ld-selftest-app 0.2.0, whose ld-selftest-1.0 >= 1.0.9 isn't published" \
-    'nothing provides ld-selftest-1.0 >= 1.0.9' "$rt" exec "${!c}" bash -c \
-    "dnf -y --disablerepo='*' --enablerepo=liberation-data install ld-selftest-app-0.2.0 2>&1"
   # Then with only the former name installed (ld-selftest-app and ld-selftest removed, so the upgrade must install
   # ld-selftest in its place):
   "$rt" exec "${!c}" rpm -e ld-selftest-app ld-selftest > "$work/old-$c.log" 2>&1 || cat "$work/old-$c.log"
@@ -389,8 +390,6 @@ check "U2: apt upgrade and full-upgrade leave the former name, ld-selftest-old, 
 check "U2: apt-get install ld-selftest-app 0.1.0 pulls in ld-selftest 1.0.1 from the repository" \
   '[ "$rc" = 0 ] && [ "$("$rt" exec "$U2" dpkg-query -W -f="\${Version}" ld-selftest ld-selftest-app)" = "1.0.10.1.0" ]'
 check "U2: installing ld-selftest removes its former name, ld-selftest-old" '! deb_installed ld-selftest-old'
-refused "U2: apt refuses ld-selftest-app 0.2.0, whose ld-selftest-1.0 (>= 1.0.9) isn't published" \
-  'ld-selftest-1.0 \(>= 1\.0\.9\)' "$rt" exec "$U2" bash -c "apt-get install -y -q ld-selftest-app=0.2.0 2>&1"
 python3 -I "$src/test/differential.py" --config "$src/test/products.toml" --github "$github" --records "$work/site-2.records" \
   --apt "$work/apt-U2.txt" --dnf "$work/dnf-F2.txt" --dnf "$work/dnf-E9.txt" > "$work/differential.log" 2>&1 && rc=0 || rc=$?
 cat "$work/differential.log"
@@ -493,8 +492,62 @@ b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.2 1.0.2 >/dev/
 b /src/test/build-dummy.sh /work/gh/liberation-data/selftest/v1.0.3 1.0.3 >/dev/null
 publish site-3 > "$work/publish-3.log" 2>&1 || { cat "$work/publish-3.log"; failed "publish without --require"; }
 check "the three newest are published, the oldest dropped" '[ "$(versions "$work/site-3/packages.json")" = "1.0.3 1.0.2 1.0.1" ]'
-check "ld-selftest-app's releases stay listed beside them" '[ "$(versions "$work/site-3/packages.json" ld-selftest-app)" = "0.2.0 0.1.0" ]'
+check "ld-selftest-app's releases stay listed beside them" '[ "$(versions "$work/site-3/packages.json" ld-selftest-app)" = "0.1.0" ]'
 check "the dropped release's signed rpm stays on its release" '[ -f "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm" ]'
+
+step "Lines: one repository, a package per line; a gate on commit statuses; dependencies met by what is served"
+lines=/work/gh/liberation-data/selftest-lines
+line() {  # line <line> <version> [<needs ld-line-1.0 >= this>]: a release of ld-line-<line>, named as fornax4j's are
+  local deps=()
+  [ -z "${3:-}" ] || deps=("DEPENDS=ld-line-1.0 (>= $3)" "REQUIRES=ld-line-1.0 >= $3")
+  b env PKG="ld-line-$1" ASSET=ld-line PREFIX="/opt/LD Line $1" "${deps[@]}" /src/test/build-dummy.sh "$lines/v$2" "$2" >/dev/null
+}
+statuses() {  # statuses <version> <json>: the commit statuses on the release's commit
+  b sh -c 'printf "%s\n" "$2" > "$1/STATUSES"' - "$lines/v$1" "$2"
+}
+line 1.0 1.0.0
+statuses 1.0.0 '{"downstream/a": "success", "downstream/b": "success", "other": "failure"}'
+line 1.0 1.0.1
+statuses 1.0.1 '{"downstream/a": "success", "downstream/b": "failure"}'
+line 1.0 1.0.2
+statuses 1.0.2 '{"downstream/a": "success"}'
+line 2.0 2.0.0 1.0.1
+line 2.0 2.0.1 1.0.0
+publish site-4 > "$work/publish-4.log" 2>&1 || { cat "$work/publish-4.log"; failed "publish the lines"; }
+check "ld-line-1.0: only v1.0.0, whose gate passed, is published" '[ "$(versions "$work/site-4/packages.json" ld-line-1.0)" = "1.0.0" ]'
+check "v1.0.1 is skipped for a failed status" \
+  'grep -q "selftest-lines v1.0.1: its gate has not passed (downstream/b is failure): not published" "$work/publish-4.log"'
+check "v1.0.2 is skipped for a missing status" \
+  'grep -q "selftest-lines v1.0.2: its gate has not passed (downstream/b is missing): not published" "$work/publish-4.log"'
+check "ld-line-2.0: v2.0.1 is published; v2.0.0, which needs ld-line-1.0 >= 1.0.1, is not" \
+  '[ "$(versions "$work/site-4/packages.json" ld-line-2.0)" = "2.0.1" ] && grep -q "selftest-lines v2.0.0: it depends on .ld-line-1.0 >= 1.0.1., which no release published with it provides: not published" "$work/publish-4.log"'
+# A line reading the other's release would find the wrong package name, or (ld-line-1.0, gated) no statuses on it.
+check "neither line looks at the other's releases" \
+  '! grep -Eq "package name .ld-line-|selftest-lines v2\.0\.[0-9]+: its gate" "$work/publish-4.log"'
+check "_redirects has the lines' repository once" '[ "$(grep -c "^/deb/pool/selftest-lines/:tag/:file " "$work/site-4/_redirects")" = 1 ]'
+check "the signed rpm is attached as ld-line-1.0-v1.0.0" '[ -f "$work/gh/liberation-data/packages/ld-line-1.0-v1.0.0/ld-line-1.0-1.0.0-1.x86_64.rpm" ]'
+publish site-g --require ld-line-1.0=liberation-data/selftest-lines@v1.0.1 > "$work/publish-g.log" 2>&1 && rc=0 || rc=$?
+check "a dispatched release whose gate hasn't passed fails the run" '[ "$rc" != 0 ] && grep -q "its gate has not passed" "$work/publish-g.log"'
+publish site-d --require ld-line-2.0=liberation-data/selftest-lines@v2.0.0 > "$work/publish-d.log" 2>&1 && rc=0 || rc=$?
+check "a dispatched release whose dependency isn't served fails the run" '[ "$rc" != 0 ] && grep -q "v2.0.0: it depends on" "$work/publish-d.log"'
+publish site-w --require ld-line-1.0=liberation-data/selftest-lines@v2.0.1 > "$work/publish-w.log" 2>&1 && rc=0 || rc=$?
+check "a dispatch naming another line's release fails the run" '[ "$rc" != 0 ] && grep -q "is not one of its releases" "$work/publish-w.log"'
+# The gate passes later (Worlds' tests went green): v1.0.1 is published, and with it v2.0.0, whose dependency it meets.
+statuses 1.0.1 '{"downstream/a": "success", "downstream/b": "success"}'
+publish site-5 --require ld-line-1.0=liberation-data/selftest-lines@v1.0.1 > "$work/publish-5.log" 2>&1 \
+  || { cat "$work/publish-5.log"; failed "publish once the gate passed"; }
+check "once its gate passes, v1.0.1 is published" '[ "$(versions "$work/site-5/packages.json" ld-line-1.0)" = "1.0.1 1.0.0" ]'
+check "and v2.0.0, whose dependency it meets" '[ "$(versions "$work/site-5/packages.json" ld-line-2.0)" = "2.0.1 2.0.0" ]'
+ln -sfn site-5 "$work/site"
+"$rt" exec "$F2" dnf -y --refresh --disablerepo='*' --enablerepo=liberation-data install ld-line-2.0 \
+  > "$work/line-F2.log" 2>&1 && rc=0 || rc=$?
+[ "$rc" = 0 ] || tail -20 "$work/line-F2.log"
+check "F2: dnf install ld-line-2.0 pulls in ld-line-1.0 1.0.1" \
+  '[ "$rc" = 0 ] && [ "$("$rt" exec "$F2" rpm -q --qf "%{VERSION} " ld-line-1.0 ld-line-2.0)" = "1.0.1 2.0.1 " ]'
+"$rt" exec "$U2" bash -c "apt-get update -q && apt-get install -y -q ld-line-2.0" > "$work/line-U2.log" 2>&1 && rc=0 || rc=$?
+[ "$rc" = 0 ] || tail -20 "$work/line-U2.log"
+check "U2: apt-get install ld-line-2.0 pulls in ld-line-1.0 1.0.1" \
+  '[ "$rc" = 0 ] && [ "$("$rt" exec "$U2" dpkg-query -W -f="\${Version} " ld-line-1.0 ld-line-2.0)" = "1.0.1 2.0.1 " ]'
 
 step "An attached signed rpm that isn't the key's, or isn't the release's package, is never used"
 rpm13=$work/gh/liberation-data/packages/ld-selftest-v1.0.3/ld-selftest-1.0.3-1.x86_64.rpm

@@ -66,7 +66,7 @@ jobs:
           fi
           [[ "$REQ_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::repo isn't owner/name"; exit 1; }
           [[ "$REQ_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag isn't vX.Y.Z"; exit 1; }
-          [[ "$REQ_PACKAGE" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "::error::package isn't a package name"; exit 1; }
+          [[ "$REQ_PACKAGE" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || { echo "::error::package isn't a package name"; exit 1; }
           echo "REQUIRE=$REQ_PACKAGE=$REQ_REPO@$REQ_TAG" >> "$GITHUB_ENV"
           echo "Publishing $REQ_PACKAGE $REQ_TAG from $REQ_REPO."
 

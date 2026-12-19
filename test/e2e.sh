@@ -199,7 +199,7 @@ refuses_records r-breaks "a Breaks" "Breaks" 'r["deb"]["Breaks"] = ["libc6"]'
 refuses_records r-prov "a Provides of another package" "Provides" 'r["rpm"]["provides"].append("bash = 5.2-1")'
 refuses_records r-nl "a line break in a field" "outside the characters" 'r["rpm"]["release"] = "1\nEpoch: 9"'
 refuses_records r-markup "markup in a dependency" "not package names" 'r["deb"]["Depends"] = ["libc6 <x>"]'
-refuses_records r-path "a Requires on a path of this repository's products" "a path of this repository" \
+refuses_records r-path "a Requires on a path other than the shells and env" "a path not among" \
   'r["rpm"]["requires"].append("/opt/ld/run")'
 refuses_records r-debpath "a Depends on a file" "not package names" 'r["deb"]["Depends"] = ["/bin/sh"]'
 refuses_records r-prod "a package products.toml doesn't list" "is not a product" 'r["package"] = r["rpm"]["name"] = r["deb"]["Package"] = "bash"'

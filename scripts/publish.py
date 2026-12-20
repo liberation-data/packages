@@ -1099,19 +1099,35 @@ def setup_files(cfg, setup, site_url, github, fpr):
     return files
 
 
-def front_page(cfg, setup, site_url, fpr, entries):
-    """index.html, the install instructions people copy, with packages.json's entries."""
+def front_page(cfg, setup, site_url, fpr, records):
+    """index.html, the install instructions people copy, from the checked records. Its commands name only packages
+    those records hold, in products.toml's order: a product with no release published yet is no package to install.
+    With none published, it gives the repository's setup and no install command. Its apt name=version is the .deb's
+    Version, which may carry a -revision the tag's version lacks."""
     pretty = ' '.join(fpr[i:i + 4] for i in range(0, 40, 4))
     values = {'SITE_URL': site_url, 'FINGERPRINT': pretty, 'NAME': cfg['name'], 'SLUG': cfg['slug']}
     rows = ''.join(f'<tr><td><code>{html.escape(x["package"])}</code></td><td>{html.escape(x["version"])}</td></tr>\n'
-                   for x in entries) or '<tr><td colspan="2">None yet.</td></tr>\n'
+                   for x in records) or '<tr><td colspan="2">None yet.</td></tr>\n'
+    names = [p['package'] for p in cfg['products'] if any(x['package'] == p['package'] for x in records)]
+    if names:
+        example = html.escape(names[0])
+        status, dnf, apt = '', f' &amp;&amp; sudo dnf install {example}', f' &amp;&amp; sudo apt install {example}'
+    else:
+        status = ('<p>No package is published here yet. Add the repository now if you like: the commands below set it '
+                  'up, and <code>dnf</code> or <code>apt</code> will find each package once it is published.</p>\n')
+        dnf = apt = ''
+    others = (f'<p>For the others, install {", ".join(f"<code>{html.escape(n)}</code>" for n in names[1:])} '
+              'instead, or as well.</p>') if len(names) > 1 else ''
+    # The rollback example: an earlier version of the example package that the indexes hold, if they hold two.
+    older = sorted((x for x in records if names and x['package'] == names[0]),
+                   key=lambda x: tuple(int(n) for n in TAG.match('v' + x['version']).groups()), reverse=True)[1:2]
+    # A block of its own, with no sentence after it: a period after the version would read as part of it.
+    downgrade = (f'<pre><code>sudo dnf downgrade {example}\n'
+                 f'sudo apt install {example}={html.escape(older[0]["deb"]["Version"])}</code></pre>\n') if older else ''
     with open(os.path.join(setup, 'index.html.in')) as f:
-        names = [p['package'] for p in cfg['products']]
-        others = (f'<p>For the others, install {", ".join(f"<code>{html.escape(n)}</code>" for n in names[1:])} '
-                  'instead, or as well.</p>') if len(names) > 1 else ''
         return fill(f.read(), {**values, 'NAME': html.escape(cfg['name']), 'SITE_URL_HTML': html.escape(site_url),
-                               'PACKAGES': rows, 'EXAMPLE': html.escape(names[0] if names else 'PACKAGE'),
-                               'OTHERS': others, 'KEEP': str(cfg['keep'])})
+                               'PACKAGES': rows, 'STATUS': status, 'DNF_INSTALL': dnf, 'APT_INSTALL': apt,
+                               'OTHERS': others, 'DOWNGRADE': downgrade, 'KEEP': str(cfg['keep'])})
 
 
 def site_files(cfg, records, setup, site_url, github, fpr, public_key, now):
@@ -1121,7 +1137,7 @@ def site_files(cfg, records, setup, site_url, github, fpr, public_key, now):
         files[cfg['slug'] + '.asc'] = f.read()
     entries = listing(cfg, github, records)
     files['packages.json'] = json.dumps({'fingerprint': fpr, 'packages': entries}, indent=1).encode()
-    files['index.html'] = front_page(cfg, setup, site_url, fpr, entries).encode()
+    files['index.html'] = front_page(cfg, setup, site_url, fpr, records).encode()
     files.update(index_files(cfg, github, records, now))
     return files
 

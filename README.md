@@ -425,3 +425,7 @@ the site (applying the built `_redirects`), github.com and GitHub's asset host. 
 
 The hosts' logs must show apt and dnf following the redirects to the asset host. All three run on every pull request
 (`.github/workflows/test.yml`).
+
+## Licence
+
+[Apache 2.0](LICENSE), for the files in this repository. Each package the site lists keeps its own licence.

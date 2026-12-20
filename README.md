@@ -17,17 +17,18 @@ indexes point at them.
 **Fedora, RHEL and other dnf systems:**
 
 ```sh
-sudo curl -fsSLo /etc/yum.repos.d/liberation-data.repo https://packages.liberation-data.com/liberation-data.repo && sudo dnf install fornax-studio
+sudo curl -fsSLo /etc/yum.repos.d/liberation-data.repo https://packages.liberation-data.com/liberation-data.repo && sudo dnf install PACKAGE
 ```
 
 **Ubuntu and Debian:**
 
 ```sh
-sudo curl -fsSLo /etc/apt/keyrings/liberation-data.asc https://packages.liberation-data.com/liberation-data.asc && sudo curl -fsSLo /etc/apt/sources.list.d/liberation-data.sources https://packages.liberation-data.com/liberation-data.sources && sudo apt update && sudo apt install fornax-studio
+sudo curl -fsSLo /etc/apt/keyrings/liberation-data.asc https://packages.liberation-data.com/liberation-data.asc && sudo curl -fsSLo /etc/apt/sources.list.d/liberation-data.sources https://packages.liberation-data.com/liberation-data.sources && sudo apt update && sudo apt install PACKAGE
 ```
 
 Notes:
-- **Other products:** install `drivine-studio` or `liberation-mail` the same way, instead or as well.
+- **`PACKAGE`:** one of the packages published, which the site's [front page](https://packages.liberation-data.com)
+  lists. Install others the same way, instead or as well.
 - **`/etc/apt/keyrings`** exists on Ubuntu 22.04+ and Debian 12+. On older systems, make it first with
   `sudo install -d -m 0755 /etc/apt/keyrings`.
 - **The key** is trusted only for this repository, through `Signed-By:` in the `.sources` file, and never system-wide.
@@ -41,8 +42,8 @@ Notes:
 **Earlier versions:** the newest three releases of each product stay in the indexes.
 
 ```sh
-sudo dnf downgrade fornax-studio                # or: sudo dnf install fornax-studio-0.4.2
-sudo apt install --allow-downgrades fornax-studio=0.4.2
+sudo dnf downgrade PACKAGE                # or: sudo dnf install PACKAGE-VERSION
+sudo apt install --allow-downgrades PACKAGE=VERSION
 ```
 
 Older releases are still on the product's GitHub Releases page.

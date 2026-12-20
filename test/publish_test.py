@@ -722,8 +722,7 @@ class FrontPage(unittest.TestCase):
     setup = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup')
 
     def page(self, cfg, *records):
-        return publish.front_page(cfg, self.setup, cfg['url'], '0' * 40,
-                                  publish.listing(cfg, 'https://github.com', list(records)))
+        return publish.front_page(cfg, self.setup, cfg['url'], '0' * 40, list(records))
 
     def test_nothing_published(self):
         page = self.page(THREE)
@@ -757,16 +756,20 @@ class FrontPage(unittest.TestCase):
         several = self.page(THREE, record('app', '1.2.0'), record('app', '1.10.0'))
         self.assertIn('<code>sudo dnf downgrade app</code>, or <code>sudo apt install app=1.2.0</code>', several)
         self.assertIn(('app', '1.2.0'), verify_site.named_on_page(several))
+        # apt takes name=version as the .deb's Version, with its revision
+        revised = self.page(THREE, record('app', '1.0.0', **{'deb.Version': '1.0.0-1'}), record('app', '1.0.1'))
+        self.assertIn('<code>sudo apt install app=1.0.0-1</code>', revised)
 
     def check(self, page, listed, apt=None, dnf=None):
         files = {'https://p/index.html': page.encode(), 'https://p/packages.json': json.dumps(
             {'packages': [{'package': n, 'version': v} for n, v in listed]}).encode()}
         names = {n for n, _ in listed}
+        apt = set(listed) if apt is None else apt
         old_get, verify_site.failures[:] = verify_site.curl_get, []
         verify_site.curl_get = files.__getitem__
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                verify_site.check_front_page('https://p', names if apt is None else apt, names if dnf is None else dnf)
+                verify_site.check_front_page('https://p', apt, names if dnf is None else dnf)
         finally:
             verify_site.curl_get = old_get
         return list(verify_site.failures)
@@ -778,11 +781,16 @@ class FrontPage(unittest.TestCase):
         self.assertEqual(self.check(self.page(THREE), []), [])
         for spoiled, why in ((page.replace('dnf install app', 'dnf install tool'), 'names tool'),
                              (page.replace('<code>kit</code>', '<code>kit</code>, <code>tool</code>'), 'names tool'),
-                             (page.replace('app=1.0.0', 'app=0.4.2'), 'names app 0.4.2')):
+                             (page.replace('app=1.0.0', 'app=0.4.2'), 'names app 0.4.2'),
+                             (page.replace('dnf install app', 'dnf install <b>tool</b>'), 'names tool'),
+                             (page.replace('dnf install app', 'dnf install &#116;ool'), 'names tool')):
             with self.subTest(why=why):
                 self.assertTrue(any(why in f for f in self.check(spoiled, listed)))
         # listed in packages.json but not in a signed index: not served
         self.assertTrue(any('names kit' in f for f in self.check(page, listed, dnf={'app'})))
+        # a version packages.json lists, but not Packages (whose Version carries a revision): apt finds no such version
+        self.assertTrue(any('names app 1.0.0' in f for f in self.check(
+            page, listed, apt={('app', '1.0.1'), ('app', '1.0.0-1'), ('kit', '1.0.0')})))
 
 
 class Extract(unittest.TestCase):

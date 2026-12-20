@@ -12,7 +12,7 @@
   nothing is downloaded. --min-redirects (default 1) is how many redirects each must follow at least.
 - index.html names only published packages: each package its install, downgrade and "For the others" lines name is
   one packages.json, Packages and primary.xml all list, and a version it names (apt install name=version) is one
-  packages.json lists for it.
+  Packages lists for it. The page is read as a browser shows it: tags dropped, entities decoded.
 
 usage: verify-site.py --site-url URL --public-key keys/liberation-data.asc [--expect SITE] [--wait 300]
 Needs gpg, gpgv and curl. A CA bundle for tests: CURL_CA_BUNDLE. gpg runs in a GNUPGHOME of its own, never the
@@ -137,7 +137,7 @@ def check_site(a, site, tmp, home):
     if not any(n == 'main/binary-amd64/Packages' for _, _, n in entries):
         fail('InRelease lists no main/binary-amd64/Packages')
     packages = b''
-    apt_names, dnf_names = set(), set()
+    apt, dnf_names = set(), set()
     for digest, size, name in entries:
         body = curl_get(f'{site}/deb/dists/stable/{name}')
         if len(body) != int(size) or hashlib.sha256(body).hexdigest() != digest:
@@ -148,7 +148,7 @@ def check_site(a, site, tmp, home):
         f = dict(re.findall(r'^([A-Za-z0-9-]+): (.*)$', stanza, re.M))
         if 'Filename' not in f:
             continue
-        apt_names.add(f['Package'])
+        apt.add((f['Package'], f['Version']))
         n, status, length = curl_head_chain(f'{site}/deb/{f["Filename"]}')
         ok = status == 200 and length == int(f['Size']) and n >= a.min_redirects
         print(f'apt {f["Package"]} {f["Version"]}: {n} redirect(s), {status}, {length} bytes', flush=True)
@@ -186,33 +186,33 @@ def check_site(a, site, tmp, home):
         print(f'dnf {name} {ver}: {n} redirect(s), {status}, {length} bytes', flush=True)
         if not (status == 200 and length == size and n >= a.min_redirects):
             fail(f'dnf {name} {ver}: {loc.get("href")} is not reachable as listed')
-    check_front_page(site, apt_names, dnf_names)
+    check_front_page(site, apt, dnf_names)
     return finish()
 
 
-# The commands and the "For the others" line index.html shows: (package, version or None) for each package they name.
-COMMAND = re.compile(r'\b(?:dnf|apt) (?:install|downgrade) (?:--\S+ )*([^\s<&=]+)(?:=([^\s<&]+))?')
-OTHERS = re.compile(r'<p>For the others, install (.*?) instead, or as well\.</p>', re.S)
+# The commands and the "For the others" line, in index.html's text: (package, version or None) for each package named.
+COMMAND = re.compile(r'\b(?:dnf|apt) (?:install|downgrade) (?:--\S+ )*([^\s&=,]*[^\s&=,.])(?:=([^\s&,]*[^\s&,.]))?')
+OTHERS = re.compile(r'For the others, install (.*?) instead, or as well\.', re.S)
 
 
 def named_on_page(page):
-    named = [(html.unescape(n), v and html.unescape(v)) for n, v in COMMAND.findall(page)]
-    for line in OTHERS.findall(page):
-        named += [(html.unescape(n), None) for n in re.findall(r'<code>(.*?)</code>', line)]
+    text = html.unescape(re.sub(r'<[^>]*>', '', page))
+    named = [(n, v or None) for n, v in COMMAND.findall(text)]
+    for line in OTHERS.findall(text):
+        named += [(n, None) for n in re.split(r',\s*', line.strip())]
     return named
 
 
-def check_front_page(site, apt_names, dnf_names):
+def check_front_page(site, apt, dnf_names):
     """Every package index.html tells people to install is one the site serves: a command naming a package not
-    published fails for everyone who copies it."""
-    listed = json.loads(curl_get(f'{site}/packages.json'))['packages']
-    versions = {(x['package'], x['version']) for x in listed}
-    served = {x['package'] for x in listed} & apt_names & dnf_names
+    published fails for everyone who copies it. apt: {(Package, Version)} as Packages lists them."""
+    listed = {x['package'] for x in json.loads(curl_get(f'{site}/packages.json'))['packages']}
+    served = listed & {n for n, _ in apt} & dnf_names
     for name, version in named_on_page(curl_get(f'{site}/index.html').decode()):
         if name not in served:
             fail(f'index.html names {name}, which packages.json, Packages and primary.xml don\'t all list')
-        elif version and (name, version) not in versions:
-            fail(f'index.html names {name} {version}, which packages.json doesn\'t list')
+        elif version and (name, version) not in apt:
+            fail(f'index.html names {name} {version}, which Packages doesn\'t list')
 
 
 def finish():

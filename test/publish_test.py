@@ -791,6 +791,9 @@ class FrontPage(unittest.TestCase):
         # a version packages.json lists, but not Packages (whose Version carries a revision): apt finds no such version
         self.assertTrue(any('names app 1.0.0' in f for f in self.check(
             page, listed, apt={('app', '1.0.1'), ('app', '1.0.0-1'), ('kit', '1.0.0')})))
+        # a revision ending in a dot, which the check step accepts: the page's period doesn't make it fail
+        dotted = self.page(THREE, record('app', '1.0.0', **{'deb.Version': '1.0.0-1.'}), record('app', '1.0.1'))
+        self.assertEqual(self.check(dotted, listed[:2], apt={('app', '1.0.1'), ('app', '1.0.0-1.')}), [])
 
 
 class Extract(unittest.TestCase):

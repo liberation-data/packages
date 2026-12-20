@@ -211,7 +211,8 @@ def check_front_page(site, apt, dnf_names):
     for name, version in named_on_page(curl_get(f'{site}/index.html').decode()):
         if name not in served:
             fail(f'index.html names {name}, which packages.json, Packages and primary.xml don\'t all list')
-        elif version and (name, version) not in apt:
+        # The page's text drops a version's trailing dots, as a sentence's period: a .deb's revision may end in one.
+        elif version and version not in {v.rstrip('.') for n, v in apt if n == name}:
             fail(f'index.html names {name} {version}, which Packages doesn\'t list')
 
 

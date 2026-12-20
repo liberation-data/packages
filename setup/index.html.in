@@ -29,8 +29,8 @@
 <p><a href="@SLUG@.asc">@SLUG@.asc</a>, fingerprint <code>@FINGERPRINT@</code>. dnf shows it when it first imports the key; check it there, or with <code>gpg --show-keys @SLUG@.asc</code>.</p>
 
 <h2>Earlier versions</h2>
-<p>The newest @KEEP@ releases of each stay in the repositories@DOWNGRADE@.</p>
-<table>
+<p>The newest @KEEP@ releases of each stay in the repositories.</p>
+@DOWNGRADE@<table>
 @PACKAGES@</table>
 
 <h2>Removing the repository</h2>

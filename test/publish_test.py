@@ -754,11 +754,12 @@ class FrontPage(unittest.TestCase):
         self.assertIn('stay in the repositories.</p>', one)
         self.assertNotRegex(one, r'downgrade|app=')
         several = self.page(THREE, record('app', '1.2.0'), record('app', '1.10.0'))
-        self.assertIn('<code>sudo dnf downgrade app</code>, or <code>sudo apt install app=1.2.0</code>', several)
+        self.assertIn('stay in the repositories.</p>\n<pre><code>sudo dnf downgrade app\nsudo apt install app=1.2.0</code></pre>',
+                      several)
         self.assertIn(('app', '1.2.0'), verify_site.named_on_page(several))
         # apt takes name=version as the .deb's Version, with its revision
         revised = self.page(THREE, record('app', '1.0.0', **{'deb.Version': '1.0.0-1'}), record('app', '1.0.1'))
-        self.assertIn('<code>sudo apt install app=1.0.0-1</code>', revised)
+        self.assertIn('sudo apt install app=1.0.0-1</code>', revised)
 
     def check(self, page, listed, apt=None, dnf=None):
         files = {'https://p/index.html': page.encode(), 'https://p/packages.json': json.dumps(
@@ -794,6 +795,9 @@ class FrontPage(unittest.TestCase):
         # a revision ending in a dot, which the check step accepts: the page's period doesn't make it fail
         dotted = self.page(THREE, record('app', '1.0.0', **{'deb.Version': '1.0.0-1.'}), record('app', '1.0.1'))
         self.assertEqual(self.check(dotted, listed[:2], apt={('app', '1.0.1'), ('app', '1.0.0-1.')}), [])
+        # a page that leaves the trailing dot off names a version apt doesn't have
+        self.assertTrue(any('names app 1.0.0-1,' in f for f in self.check(
+            dotted.replace('app=1.0.0-1.', 'app=1.0.0-1'), listed[:2], apt={('app', '1.0.1'), ('app', '1.0.0-1.')})))
 
 
 class Extract(unittest.TestCase):

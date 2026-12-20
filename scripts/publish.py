@@ -1121,8 +1121,9 @@ def front_page(cfg, setup, site_url, fpr, records):
     # The rollback example: an earlier version of the example package that the indexes hold, if they hold two.
     older = sorted((x for x in records if names and x['package'] == names[0]),
                    key=lambda x: tuple(int(n) for n in TAG.match('v' + x['version']).groups()), reverse=True)[1:2]
-    downgrade = (f': <code>sudo dnf downgrade {example}</code>, or '
-                 f'<code>sudo apt install {example}={html.escape(older[0]["deb"]["Version"])}</code>') if older else ''
+    # A block of its own, with no sentence after it: a period after the version would read as part of it.
+    downgrade = (f'<pre><code>sudo dnf downgrade {example}\n'
+                 f'sudo apt install {example}={html.escape(older[0]["deb"]["Version"])}</code></pre>\n') if older else ''
     with open(os.path.join(setup, 'index.html.in')) as f:
         return fill(f.read(), {**values, 'NAME': html.escape(cfg['name']), 'SITE_URL_HTML': html.escape(site_url),
                                'PACKAGES': rows, 'STATUS': status, 'DNF_INSTALL': dnf, 'APT_INSTALL': apt,

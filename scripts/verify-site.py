@@ -191,7 +191,7 @@ def check_site(a, site, tmp, home):
 
 
 # The commands and the "For the others" line, in index.html's text: (package, version or None) for each package named.
-COMMAND = re.compile(r'\b(?:dnf|apt) (?:install|downgrade) (?:--\S+ )*([^\s&=,]*[^\s&=,.])(?:=([^\s&,]*[^\s&,.]))?')
+COMMAND = re.compile(r'\b(?:dnf|apt) (?:install|downgrade) (?:--\S+ )*([^\s&=,]+)(?:=([^\s&,]+))?')
 OTHERS = re.compile(r'For the others, install (.*?) instead, or as well\.', re.S)
 
 
@@ -211,8 +211,7 @@ def check_front_page(site, apt, dnf_names):
     for name, version in named_on_page(curl_get(f'{site}/index.html').decode()):
         if name not in served:
             fail(f'index.html names {name}, which packages.json, Packages and primary.xml don\'t all list')
-        # The page's text drops a version's trailing dots, as a sentence's period: a .deb's revision may end in one.
-        elif version and version not in {v.rstrip('.') for n, v in apt if n == name}:
+        elif version and (name, version) not in apt:
             fail(f'index.html names {name} {version}, which Packages doesn\'t list')
 
 

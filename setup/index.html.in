@@ -17,19 +17,19 @@
 <body>
 <h1>@NAME@ packages</h1>
 <p>Signed dnf and apt repositories. Add one once, and <code>dnf upgrade</code> or <code>apt upgrade</code> keeps them up to date.</p>
-
+@STATUS@
 <h2>Fedora, RHEL and other dnf systems</h2>
-<pre><code>sudo curl -fsSLo /etc/yum.repos.d/@SLUG@.repo @SITE_URL_HTML@/@SLUG@.repo &amp;&amp; sudo dnf install @EXAMPLE@</code></pre>
+<pre><code>sudo curl -fsSLo /etc/yum.repos.d/@SLUG@.repo @SITE_URL_HTML@/@SLUG@.repo@DNF_INSTALL@</code></pre>
 
 <h2>Ubuntu, Debian</h2>
-<pre><code>sudo curl -fsSLo /etc/apt/keyrings/@SLUG@.asc @SITE_URL_HTML@/@SLUG@.asc &amp;&amp; sudo curl -fsSLo /etc/apt/sources.list.d/@SLUG@.sources @SITE_URL_HTML@/@SLUG@.sources &amp;&amp; sudo apt update &amp;&amp; sudo apt install @EXAMPLE@</code></pre>
+<pre><code>sudo curl -fsSLo /etc/apt/keyrings/@SLUG@.asc @SITE_URL_HTML@/@SLUG@.asc &amp;&amp; sudo curl -fsSLo /etc/apt/sources.list.d/@SLUG@.sources @SITE_URL_HTML@/@SLUG@.sources &amp;&amp; sudo apt update@APT_INSTALL@</code></pre>
 @OTHERS@
 
 <h2>The signing key</h2>
 <p><a href="@SLUG@.asc">@SLUG@.asc</a>, fingerprint <code>@FINGERPRINT@</code>. dnf shows it when it first imports the key; check it there, or with <code>gpg --show-keys @SLUG@.asc</code>.</p>
 
 <h2>Earlier versions</h2>
-<p>The newest @KEEP@ releases of each stay in the repositories: <code>sudo dnf downgrade @EXAMPLE@</code>, or <code>sudo apt install @EXAMPLE@=0.4.2</code>.</p>
+<p>The newest @KEEP@ releases of each stay in the repositories@DOWNGRADE@.</p>
 <table>
 @PACKAGES@</table>
 

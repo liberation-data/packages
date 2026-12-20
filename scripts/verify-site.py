@@ -10,6 +10,9 @@
 - Every package the indexes list is reachable: for apt, <site>/deb/<Filename> answers with redirects ending in a 200
   of the size Packages gives; for dnf, xml:base + href answers likewise with the size primary.xml gives. HEAD only:
   nothing is downloaded. --min-redirects (default 1) is how many redirects each must follow at least.
+- index.html names only published packages: each package its install, downgrade and "For the others" lines name is
+  one packages.json, Packages and primary.xml all list, and a version it names (apt install name=version) is one
+  packages.json lists for it.
 
 usage: verify-site.py --site-url URL --public-key keys/liberation-data.asc [--expect SITE] [--wait 300]
 Needs gpg, gpgv and curl. A CA bundle for tests: CURL_CA_BUNDLE. gpg runs in a GNUPGHOME of its own, never the
@@ -18,6 +21,8 @@ caller's, and its agent is stopped on the way out, so no gpg-agent outlives the 
 import argparse
 import gzip
 import hashlib
+import html
+import json
 import os
 import re
 import subprocess
@@ -132,6 +137,7 @@ def check_site(a, site, tmp, home):
     if not any(n == 'main/binary-amd64/Packages' for _, _, n in entries):
         fail('InRelease lists no main/binary-amd64/Packages')
     packages = b''
+    apt_names, dnf_names = set(), set()
     for digest, size, name in entries:
         body = curl_get(f'{site}/deb/dists/stable/{name}')
         if len(body) != int(size) or hashlib.sha256(body).hexdigest() != digest:
@@ -142,6 +148,7 @@ def check_site(a, site, tmp, home):
         f = dict(re.findall(r'^([A-Za-z0-9-]+): (.*)$', stanza, re.M))
         if 'Filename' not in f:
             continue
+        apt_names.add(f['Package'])
         n, status, length = curl_head_chain(f'{site}/deb/{f["Filename"]}')
         ok = status == 200 and length == int(f['Size']) and n >= a.min_redirects
         print(f'apt {f["Package"]} {f["Version"]}: {n} redirect(s), {status}, {length} bytes', flush=True)
@@ -173,12 +180,39 @@ def check_site(a, site, tmp, home):
         base = loc.get('{http://www.w3.org/XML/1998/namespace}base') or loc.get('xml:base') or f'{site}/rpm/'
         size = int(pkg.find('c:size', ns).get('package'))
         name = pkg.find('c:name', ns).text
+        dnf_names.add(name)
         ver = pkg.find('c:version', ns).get('ver')
         n, status, length = curl_head_chain(base.rstrip('/') + '/' + loc.get('href'))
         print(f'dnf {name} {ver}: {n} redirect(s), {status}, {length} bytes', flush=True)
         if not (status == 200 and length == size and n >= a.min_redirects):
             fail(f'dnf {name} {ver}: {loc.get("href")} is not reachable as listed')
+    check_front_page(site, apt_names, dnf_names)
     return finish()
+
+
+# The commands and the "For the others" line index.html shows: (package, version or None) for each package they name.
+COMMAND = re.compile(r'\b(?:dnf|apt) (?:install|downgrade) (?:--\S+ )*([^\s<&=]+)(?:=([^\s<&]+))?')
+OTHERS = re.compile(r'<p>For the others, install (.*?) instead, or as well\.</p>', re.S)
+
+
+def named_on_page(page):
+    named = [(html.unescape(n), v and html.unescape(v)) for n, v in COMMAND.findall(page)]
+    for line in OTHERS.findall(page):
+        named += [(html.unescape(n), None) for n in re.findall(r'<code>(.*?)</code>', line)]
+    return named
+
+
+def check_front_page(site, apt_names, dnf_names):
+    """Every package index.html tells people to install is one the site serves: a command naming a package not
+    published fails for everyone who copies it."""
+    listed = json.loads(curl_get(f'{site}/packages.json'))['packages']
+    versions = {(x['package'], x['version']) for x in listed}
+    served = {x['package'] for x in listed} & apt_names & dnf_names
+    for name, version in named_on_page(curl_get(f'{site}/index.html').decode()):
+        if name not in served:
+            fail(f'index.html names {name}, which packages.json, Packages and primary.xml don\'t all list')
+        elif version and (name, version) not in versions:
+            fail(f'index.html names {name} {version}, which packages.json doesn\'t list')
 
 
 def finish():

@@ -28,6 +28,10 @@ spec = importlib.util.spec_from_file_location(
     'publish', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'publish.py'))
 publish = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publish)
+spec = importlib.util.spec_from_file_location(
+    'verify_site', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts', 'verify-site.py'))
+verify_site = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(verify_site)
 
 
 class Source:
@@ -706,6 +710,79 @@ class SignIndex(unittest.TestCase):
             f.write('x')
         assert_dies(self, 'must be empty', publish.sign_index_step, CFG, records, None, out, 'https://github.com',
                     CFG['url'], self.setup, self.key, '0' * 40)
+
+
+THREE = {**CFG, 'products': CFG['products'] + [{**CFG['products'][1], 'package': 'tool', 'repo': 'o/tool'}]}
+
+
+class FrontPage(unittest.TestCase):
+    """index.html names only what packages.json lists, in products.toml's order; verify-site fails a page that names
+    anything else."""
+
+    setup = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'setup')
+
+    def page(self, cfg, *records):
+        return publish.front_page(cfg, self.setup, cfg['url'], '0' * 40,
+                                  publish.listing(cfg, 'https://github.com', list(records)))
+
+    def test_nothing_published(self):
+        page = self.page(THREE)
+        self.assertIn('No package is published here yet', page)
+        self.assertNotRegex(page, r'(dnf|apt) (install|downgrade)')
+        self.assertNotIn('For the others', page)
+        self.assertIn('example.repo</code></pre>', page)
+        self.assertIn('&amp;&amp; sudo apt update</code></pre>', page)
+        self.assertIn('None yet.', page)
+        self.assertEqual(verify_site.named_on_page(page), [])
+
+    def test_one_published_that_isnt_first(self):
+        page = self.page(THREE, record('kit'))
+        self.assertIn('sudo dnf install kit</code>', page)
+        self.assertIn('sudo apt install kit</code>', page)
+        self.assertNotIn('For the others', page)
+        self.assertNotIn('No package is published', page)
+        self.assertEqual({n for n, _ in verify_site.named_on_page(page)}, {'kit'})
+
+    def test_several_in_products_toml_order(self):
+        page = self.page(THREE, record('tool'), record('app'))
+        self.assertIn('sudo dnf install app</code>', page)
+        self.assertIn('<p>For the others, install <code>tool</code> instead, or as well.</p>', page)
+        self.assertNotIn('kit', page)
+        self.assertEqual({n for n, _ in verify_site.named_on_page(page)}, {'app', 'tool'})
+
+    def test_earlier_versions_example(self):
+        one = self.page(THREE, record('app'), record('kit'), record('kit', '1.0.1'))
+        self.assertIn('stay in the repositories.</p>', one)
+        self.assertNotRegex(one, r'downgrade|app=')
+        several = self.page(THREE, record('app', '1.2.0'), record('app', '1.10.0'))
+        self.assertIn('<code>sudo dnf downgrade app</code>, or <code>sudo apt install app=1.2.0</code>', several)
+        self.assertIn(('app', '1.2.0'), verify_site.named_on_page(several))
+
+    def check(self, page, listed, apt=None, dnf=None):
+        files = {'https://p/index.html': page.encode(), 'https://p/packages.json': json.dumps(
+            {'packages': [{'package': n, 'version': v} for n, v in listed]}).encode()}
+        names = {n for n, _ in listed}
+        old_get, verify_site.failures[:] = verify_site.curl_get, []
+        verify_site.curl_get = files.__getitem__
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                verify_site.check_front_page('https://p', names if apt is None else apt, names if dnf is None else dnf)
+        finally:
+            verify_site.curl_get = old_get
+        return list(verify_site.failures)
+
+    def test_verify_site_fails_a_page_naming_an_unpublished_package(self):
+        page = self.page(THREE, record('app'), record('app', '1.0.1'), record('kit'))
+        listed = [('app', '1.0.1'), ('app', '1.0.0'), ('kit', '1.0.0')]
+        self.assertEqual(self.check(page, listed), [])
+        self.assertEqual(self.check(self.page(THREE), []), [])
+        for spoiled, why in ((page.replace('dnf install app', 'dnf install tool'), 'names tool'),
+                             (page.replace('<code>kit</code>', '<code>kit</code>, <code>tool</code>'), 'names tool'),
+                             (page.replace('app=1.0.0', 'app=0.4.2'), 'names app 0.4.2')):
+            with self.subTest(why=why):
+                self.assertTrue(any(why in f for f in self.check(spoiled, listed)))
+        # listed in packages.json but not in a signed index: not served
+        self.assertTrue(any('names kit' in f for f in self.check(page, listed, dnf={'app'})))
 
 
 class Extract(unittest.TestCase):

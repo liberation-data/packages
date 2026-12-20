@@ -146,6 +146,9 @@ check "v0.9.8 is skipped for a .deb control that isn't UTF-8" 'grep -q "v0.9.8: 
 check "the signed rpm is attached to the packages release" '[ -f "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm" ]'
 check "_redirects sends the product's pool to its releases" 'grep -qx "/deb/pool/selftest/:tag/:file $github/liberation-data/selftest/releases/download/:tag/:file 302" "$work/site-1/_redirects"'
 check "the setup files name the site" 'grep -q "^baseurl=$site_url/rpm$" "$work/site-1/liberation-data.repo" && grep -q "^URIs: $site_url/deb$" "$work/site-1/liberation-data.sources"'
+check "the front page installs ld-selftest, the one package published, and names no other" \
+  'grep -q "sudo dnf install ld-selftest</code>" "$work/site-1/index.html" && grep -q "sudo apt install ld-selftest</code>" "$work/site-1/index.html" && ! grep -q -e "For the others" -e "ld-selftest-app" -e "ld-line" "$work/site-1/index.html"'
+check "the front page gives no earlier-version example with one version published" '! grep -q -e "downgrade" -e "ld-selftest=" "$work/site-1/index.html"'
 
 step "The keyed steps trust nothing the unkeyed ones could forge"
 # Each spoiled plan or site below must be refused by the step that reads it, naming why.
@@ -301,6 +304,9 @@ check "v1.0.1 and v1.0.0 are published" '[ "$(versions "$work/site-2/packages.js
 check "ld-selftest-app 0.1.0 is published" '[ "$(versions "$work/site-2/packages.json" ld-selftest-app)" = "0.1.0" ]'
 check "ld-selftest-app 0.2.0 is not, as no ld-selftest-1.0 >= 1.0.9 is published with it" \
   'grep -q "selftest-app v0.2.0: it depends on .ld-selftest-1.0 >= 1.0.9., which no release published with it provides: not published" "$work/publish-2.log"'
+check "the front page names ld-selftest-app among the others, and no unpublished line" \
+  'grep -q "<p>For the others, install <code>ld-selftest-app</code> instead, or as well.</p>" "$work/site-2/index.html" && ! grep -q "ld-line" "$work/site-2/index.html"'
+check "the front page's rollback example is a version published" 'grep -q "sudo apt install ld-selftest=1.0.0</code>" "$work/site-2/index.html"'
 check "v1.0.0's signed rpm is reused, not signed again" '[ "$(sha256sum "$work/gh/liberation-data/packages/ld-selftest-v1.0.0/ld-selftest-1.0.0-1.x86_64.rpm")" = "$signed_before" ] && grep -q "v1.0.0: signed rpm already on" "$work/publish-2.log"'
 ln -sfn site-2 "$work/site"
 
@@ -469,6 +475,10 @@ verify_refuses "verify-site: a filelists that doesn't match repomd.xml fails" "f
 bad_site bad-public-key
 b bash -c 'GNUPGHOME=/work/gnupg-other gpg --batch --armor --export > /work/bad-public-key/liberation-data.asc' 2>/dev/null
 verify_refuses "verify-site: a served public key that isn't the key fails" "liberation-data.asc is not the public key"
+
+bad_site bad-front-page
+sed -i 's|<code>ld-selftest-app</code>|<code>ld-selftest-app</code>, <code>ld-line-1.0</code>|' "$work/bad-front-page/index.html"
+verify_refuses "verify-site: a front page naming an unpublished package fails" "index.html names ld-line-1.0"
 
 ln -sfn site-2 "$work/site"
 rpm11=$work/gh/liberation-data/packages/ld-selftest-v1.0.1/ld-selftest-1.0.1-1.x86_64.rpm

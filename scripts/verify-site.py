@@ -191,7 +191,9 @@ def check_site(a, site, tmp, home):
 
 
 # The commands and the "For the others" line, in index.html's text: (package, version or None) for each package named.
-COMMAND = re.compile(r'\b(?:dnf|apt) (?:install|downgrade) (?:--\S+ )*([^\s&=,]+)(?:=([^\s&,]+))?')
+# The apt line's first install, `apt install -y curl`, is curl from the distribution (a fresh Ubuntu has none), not a
+# package of this site: that exact command, ending at curl, is passed over; any other naming curl is checked as usual.
+COMMAND = re.compile(r'\b(?:dnf|apt) (?:install|downgrade) (?!-y curl\s*(?:&|$))(?:--\S+ )*([^\s&=,]+)(?:=([^\s&,]+))?')
 OTHERS = re.compile(r'For the others, install (.*?) instead, or as well\.', re.S)
 
 

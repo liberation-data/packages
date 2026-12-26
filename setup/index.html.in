@@ -16,13 +16,13 @@
 </head>
 <body>
 <h1>@NAME@ packages</h1>
-<p>Signed dnf and apt repositories. Add one once, and <code>dnf upgrade</code> or <code>apt upgrade</code> keeps them up to date.</p>
+<p>Signed dnf and apt repositories. Add one once, and <code>sudo dnf upgrade</code> or <code>sudo apt update &amp;&amp; sudo apt upgrade</code> keeps them up to date.</p>
 @STATUS@
 <h2>Fedora, RHEL and other dnf systems</h2>
 <pre><code>sudo curl -fsSLo /etc/yum.repos.d/@SLUG@.repo @SITE_URL_HTML@/@SLUG@.repo@DNF_INSTALL@</code></pre>
 
 <h2>Ubuntu, Debian</h2>
-<pre><code>sudo curl -fsSLo /etc/apt/keyrings/@SLUG@.asc @SITE_URL_HTML@/@SLUG@.asc &amp;&amp; sudo curl -fsSLo /etc/apt/sources.list.d/@SLUG@.sources @SITE_URL_HTML@/@SLUG@.sources &amp;&amp; sudo apt update@APT_INSTALL@</code></pre>
+<pre><code>sudo apt update &amp;&amp; sudo apt install -y curl &amp;&amp; sudo curl -fsSLo /etc/apt/keyrings/@SLUG@.asc @SITE_URL_HTML@/@SLUG@.asc &amp;&amp; sudo curl -fsSLo /etc/apt/sources.list.d/@SLUG@.sources @SITE_URL_HTML@/@SLUG@.sources &amp;&amp; sudo apt update@APT_INSTALL@</code></pre>
 @OTHERS@
 
 <h2>The signing key</h2>

@@ -6,7 +6,7 @@ Signed dnf and apt repositories at **https://packages.liberation-data.com** for:
 - Liberation Mail (`liberation-mail`);
 - Fornax4j (`fornax4j`), the model server the apps' packages depend on, once a release carries its packages.
 
-Add the repository once, and `dnf upgrade` or `apt upgrade` brings each new release.
+Add the repository once, and `sudo dnf upgrade` or `sudo apt update && sudo apt upgrade` brings each new release.
 
 This repository holds the publishing: the allowlist of products, the workflow that rebuilds and signs the indexes, the
 public key, the setup files and the tests. **The packages themselves stay on each product's GitHub Releases**; the
@@ -23,7 +23,7 @@ sudo curl -fsSLo /etc/yum.repos.d/liberation-data.repo https://packages.liberati
 **Ubuntu and Debian:**
 
 ```sh
-sudo curl -fsSLo /etc/apt/keyrings/liberation-data.asc https://packages.liberation-data.com/liberation-data.asc && sudo curl -fsSLo /etc/apt/sources.list.d/liberation-data.sources https://packages.liberation-data.com/liberation-data.sources && sudo apt update && sudo apt install PACKAGE
+sudo apt update && sudo apt install -y curl && sudo curl -fsSLo /etc/apt/keyrings/liberation-data.asc https://packages.liberation-data.com/liberation-data.asc && sudo curl -fsSLo /etc/apt/sources.list.d/liberation-data.sources https://packages.liberation-data.com/liberation-data.sources && sudo apt update && sudo apt install PACKAGE
 ```
 
 Notes:

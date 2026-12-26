@@ -727,10 +727,12 @@ class FrontPage(unittest.TestCase):
     def test_nothing_published(self):
         page = self.page(THREE)
         self.assertIn('No package is published here yet', page)
-        self.assertNotRegex(page, r'(dnf|apt) (install|downgrade)')
+        self.assertNotRegex(page, r'(dnf|apt) (install|downgrade) (?!-y curl &)')
         self.assertNotIn('For the others', page)
         self.assertIn('example.repo</code></pre>', page)
         self.assertIn('&amp;&amp; sudo apt update</code></pre>', page)
+        self.assertIn('<pre><code>sudo apt update &amp;&amp; sudo apt install -y curl &amp;&amp; sudo curl -fsSLo '
+                      '/etc/apt/keyrings/', page)
         self.assertIn('None yet.', page)
         self.assertEqual(verify_site.named_on_page(page), [])
 
@@ -780,7 +782,20 @@ class FrontPage(unittest.TestCase):
         listed = [('app', '1.0.1'), ('app', '1.0.0'), ('kit', '1.0.0')]
         self.assertEqual(self.check(page, listed), [])
         self.assertEqual(self.check(self.page(THREE), []), [])
+        # the apt line's curl comes from the distribution, and is no package of the site's; any other curl is checked
+        self.assertIn('apt install -y curl &amp;&amp;', page)
+        self.assertNotIn('curl', {n for n, _ in verify_site.named_on_page(page)})
         for spoiled, why in ((page.replace('dnf install app', 'dnf install tool'), 'names tool'),
+                             (page.replace('apt install -y curl', 'apt install -y curlx'), 'names -y'),
+                             (page.replace('apt install -y curl', 'apt install curl'), 'names curl'),
+                             (page.replace('sudo apt install app', 'sudo apt install -y curl tool'), 'names -y'),
+                             (page.replace('apt install -y curl &amp;&amp;', 'apt install -y curl &amp;'), 'names -y'),
+                             (page.replace('apt install -y curl &amp;&amp;', 'apt install -y curl\n&amp;&amp;'),
+                              'names -y'),
+                             (page.replace('apt install -y curl', 'apt downgrade -y curl'), 'names -y'),
+                             (page.replace('sudo apt install app', 'sudo apt install -y curl'), 'names -y'),
+                             (page.replace('dnf install app', 'dnf install -y curl &amp;&amp; sudo dnf install app'),
+                              'names -y'),
                              (page.replace('<code>kit</code>', '<code>kit</code>, <code>tool</code>'), 'names tool'),
                              (page.replace('app=1.0.0', 'app=0.4.2'), 'names app 0.4.2'),
                              (page.replace('dnf install app', 'dnf install <b>tool</b>'), 'names tool'),

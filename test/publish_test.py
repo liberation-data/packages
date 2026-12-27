@@ -815,6 +815,86 @@ class FrontPage(unittest.TestCase):
             dotted.replace('app=1.0.0-1.', 'app=1.0.0-1'), listed[:2], apt={('app', '1.0.1'), ('app', '1.0.0-1.')})))
 
 
+class WaitForIndexes(unittest.TestCase):
+    """verify-site --expect waits until every index file under deb/dists/stable/ and rpm/repodata/ is the built site's:
+    a CDN serving the new InRelease and repomd.xml beside an old Release or Packages is still propagating, not broken
+    (publish run 52163646221)."""
+    FRESH = {'deb/dists/stable/InRelease': b'in2', 'deb/dists/stable/Release': b'rel2',
+             'deb/dists/stable/Release.gpg': b'sig2', 'deb/dists/stable/main/binary-amd64/Packages': b'pk2',
+             'rpm/repodata/repomd.xml': b'md2', 'rpm/repodata/repomd.xml.asc': b'mdsig2',
+             'rpm/repodata/abc-primary.xml.gz': b'pr2'}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        for name, body in self.FRESH.items():
+            os.makedirs(os.path.dirname(os.path.join(self.dir, name)), exist_ok=True)
+            with open(os.path.join(self.dir, name), 'wb') as f:
+                f.write(body)
+
+    def wait(self, served, expect, wait=30, fresh_after=None):
+        """Runs wait_for_indexes on a site serving `served` (a 404 for what it lacks), FRESH from the `fresh_after`th
+        sleep on: (result, sleeps, output, failures)."""
+        clock, sleeps = [0], []
+
+        def get(url):
+            path = url.removeprefix('https://p/')
+            if path not in served:
+                raise RuntimeError(f'GET {url}: curl exit 22')
+            return served[path]
+
+        def sleep(s):
+            sleeps.append(s)
+            clock[0] += s
+            if len(sleeps) == fresh_after:
+                served.update(self.FRESH)
+        old, verify_site.failures[:] = (verify_site.curl_get, verify_site.time), []
+        verify_site.curl_get = get
+        verify_site.time = type('Clock', (), {'time': staticmethod(lambda: clock[0]), 'sleep': staticmethod(sleep)})
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                got = verify_site.wait_for_indexes('https://p', expect, wait)
+        finally:
+            verify_site.curl_get, verify_site.time = old
+        return got, sleeps, out.getvalue(), list(verify_site.failures)
+
+    def test_waits_for_every_index_file_not_just_inrelease_and_repomd(self):
+        # The failed run: new InRelease and repomd.xml, old Release, Release.gpg and Packages
+        stale = {**self.FRESH, 'deb/dists/stable/Release': b'rel1', 'deb/dists/stable/Release.gpg': b'sig1',
+                 'deb/dists/stable/main/binary-amd64/Packages': b'pk1'}
+        got, sleeps, out, failures = self.wait(stale, self.dir, fresh_after=2)
+        self.assertEqual((got, sleeps, failures), (self.FRESH, [10, 10], []))
+        self.assertEqual(out.count(f'3 of 7 index files not yet as {self.dir} has them'), 2)
+        # repomd.xml.asc and the files repomd.xml lists count too; a file not served yet is stale
+        for name in ('rpm/repodata/repomd.xml.asc', 'rpm/repodata/abc-primary.xml.gz'):
+            got, sleeps, out, failures = self.wait({**self.FRESH, name: b'old'}, self.dir, fresh_after=1)
+            self.assertEqual((got, sleeps, failures), (self.FRESH, [10], []))
+            self.assertIn('1 of 7 index files', out)
+        missing = {k: v for k, v in self.FRESH.items() if k != 'rpm/repodata/abc-primary.xml.gz'}
+        got, sleeps, out, failures = self.wait(missing, self.dir, fresh_after=1)
+        self.assertEqual((got, sleeps, failures), (self.FRESH, [10], []))
+        self.assertIn('abc-primary.xml.gz: curl exit 22', out)
+
+    def test_a_folder_that_is_not_a_built_site_fails_at_once(self):
+        os.remove(os.path.join(self.dir, 'rpm/repodata/repomd.xml'))
+        with self.assertRaisesRegex(RuntimeError, 'no rpm/repodata/repomd.xml'):
+            self.wait(dict(self.FRESH), self.dir)
+
+    def test_gives_up_after_wait(self):
+        got, sleeps, out, failures = self.wait({**self.FRESH, 'deb/dists/stable/Release': b'rel1'}, self.dir, wait=25)
+        self.assertIsNone(got)
+        self.assertEqual(sleeps, [10, 10, 10])
+        self.assertEqual(failures, ["https://p doesn't serve the expected indexes after 25s"])
+
+    def test_without_expect_reads_inrelease_and_repomd_whatever_they_are(self):
+        old = {'deb/dists/stable/InRelease': b'in1', 'rpm/repodata/repomd.xml': b'md1'}
+        got, sleeps, out, failures = self.wait(dict(old), None)
+        self.assertEqual((got, sleeps, out, failures), (old, [], '', []))
+        # one not served yet is waited for
+        got, sleeps, out, failures = self.wait({'deb/dists/stable/InRelease': b'in1'}, None, fresh_after=1)
+        self.assertEqual((got['rpm/repodata/repomd.xml'], sleeps, failures), (b'md2', [10], []))
+
+
 class Extract(unittest.TestCase):
     """What the index step reads from a package, with rpm and dpkg-deb stubbed."""
 

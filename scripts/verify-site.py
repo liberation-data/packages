@@ -5,8 +5,10 @@
 - InRelease and Release.gpg verify against the public key; each index file InRelease lists has the size and SHA256
   it gives; repomd.xml.asc verifies repomd.xml, and every file repomd.xml lists (primary, filelists, other) has the
   checksum it gives: dnf fetches filelists too, so one that doesn't match breaks it as surely as primary.
-- With --expect DIR (the site just built), the served InRelease and repomd.xml are DIR's: waits up to --wait seconds
-  for a deployment to go live.
+- With --expect DIR (the site just built), every index file the check reads is DIR's: each file under
+  DIR/deb/dists/stable/ and DIR/rpm/repodata/ (InRelease, Release, Release.gpg, the Packages files, repomd.xml,
+  repomd.xml.asc and the files it lists). Waits up to --wait seconds, trying every 10 s, until all are served as DIR
+  has them, so a CDN still serving some old copies after a deployment isn't read as a broken site; then checks.
 - Every package the indexes list is reachable: for apt, <site>/deb/<Filename> answers with redirects ending in a 200
   of the size Packages gives; for dnf, xml:base + href answers likewise with the size primary.xml gives. HEAD only:
   nothing is downloaded. --min-redirects (default 1) is how many redirects each must follow at least.
@@ -89,29 +91,57 @@ def main():
         subprocess.run(['gpgconf', '--homedir', home, '--kill', 'all'], capture_output=True)
 
 
+def expected_indexes(expect):
+    """{path on the site: bytes} for each file under DIR/deb/dists/stable/ and DIR/rpm/repodata/. A DIR without
+    InRelease or repomd.xml is not a built site: an error at once, not a wait for files that will never come."""
+    want = {}
+    for d in ('deb/dists/stable', 'rpm/repodata'):
+        for root, _, names in os.walk(os.path.join(expect, d)):
+            for n in names:
+                with open(os.path.join(root, n), 'rb') as f:
+                    want[os.path.relpath(os.path.join(root, n), expect).replace(os.sep, '/')] = f.read()
+    for p in ('deb/dists/stable/InRelease', 'rpm/repodata/repomd.xml'):
+        if p not in want:
+            raise RuntimeError(f'--expect {expect}: no {p}')
+    return want
+
+
+def wait_for_indexes(site, expect, wait):
+    """Fetches InRelease and repomd.xml, and with --expect DIR every file expected_indexes gives, every 10 s until all
+    are served (with DIR, each as DIR has it) or `wait` seconds pass (then fails, giving None).
+    Returns {path on the site: bytes}."""
+    want = expected_indexes(expect) if expect else {}
+    paths = sorted(set(want) | {'deb/dists/stable/InRelease', 'rpm/repodata/repomd.xml'})
+    deadline = time.time() + wait
+    while True:
+        got, stale = {}, 0
+        for p in paths:
+            try:
+                got[p] = curl_get(f'{site}/{p}')
+            except RuntimeError as e:
+                got[p] = None
+                print(e, flush=True)
+            if got[p] is None or (expect and got[p] != want[p]):
+                stale += 1
+        if not stale:
+            return got
+        if expect:
+            print(f'{stale} of {len(paths)} index files not yet as {expect} has them', flush=True)
+        if time.time() > deadline:
+            fail(f'{site} doesn\'t serve the expected indexes after {wait}s')
+            return None
+        time.sleep(10)
+
+
 def check_site(a, site, tmp, home):
     keyring = os.path.join(tmp, 'key.gpg')
     if gpg_out(home, '--yes', '--dearmor', '--output', keyring, a.public_key).returncode != 0:
         raise RuntimeError(f'gpg could not read {a.public_key}')
 
-    want_inrelease = want_repomd = None
-    if a.expect:
-        want_inrelease = open(os.path.join(a.expect, 'deb/dists/stable/InRelease'), 'rb').read()
-        want_repomd = open(os.path.join(a.expect, 'rpm/repodata/repomd.xml'), 'rb').read()
-    deadline = time.time() + a.wait
-    while True:
-        try:
-            inrelease = curl_get(f'{site}/deb/dists/stable/InRelease')
-            repomd = curl_get(f'{site}/rpm/repodata/repomd.xml')
-        except RuntimeError as e:
-            inrelease = repomd = None
-            print(e, flush=True)
-        if inrelease is not None and (not a.expect or (inrelease == want_inrelease and repomd == want_repomd)):
-            break
-        if time.time() > deadline:
-            fail(f'{site} doesn\'t serve the expected indexes after {a.wait}s')
-            return finish()
-        time.sleep(10)
+    got = wait_for_indexes(site, a.expect, a.wait)
+    if got is None:
+        return finish()
+    inrelease, repomd = got['deb/dists/stable/InRelease'], got['rpm/repodata/repomd.xml']
 
     # The site serves the key under the name the repository's own file has: keys/<slug>.asc as <slug>.asc.
     key_name = os.path.basename(a.public_key)

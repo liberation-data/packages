@@ -472,6 +472,21 @@ filelists=$(find "$work/bad-filelists/rpm/repodata" -name '*filelists.xml.gz')
 printf 'x' >> "$filelists"
 verify_refuses "verify-site: a filelists that doesn't match repomd.xml fails" "filelists doesn't match repomd.xml"
 
+# Just after a deployment a cache can serve an old copy of one index beside the new others (the 0.1.6 publish run):
+# with --expect, verify-site waits for every index, not only InRelease and repomd.xml, and names the one still old.
+for stale in deb/dists/stable/Release rpm/repodata/repomd.xml.asc; do
+  bad_site "stale-${stale##*/}"
+  cp "$work/site-1/$stale" "$work/stale-${stale##*/}/$stale"
+  v=$((v + 1)); log=$work/verify-bad-$v.log
+  b python3 -I /src/scripts/verify-site.py --site-url "$site_url" --public-key /work/keys/liberation-data.asc \
+    --expect /work/site-2 --wait 0 > "$log" 2>&1 && rc=0 || rc=$?
+  if [ "$rc" != 0 ] && grep -q "doesn't serve the expected indexes after 0s: $stale\$" "$log"; then
+    pass "verify-site --expect: an old ${stale##*/} beside the new indexes is waited for, and named"
+  else
+    failed "verify-site --expect: an old ${stale##*/} beside the new indexes is waited for, and named"; tail -8 "$log" | sed 's/^/     /'
+  fi
+done
+
 bad_site bad-public-key
 b bash -c 'GNUPGHOME=/work/gnupg-other gpg --batch --armor --export > /work/bad-public-key/liberation-data.asc' 2>/dev/null
 verify_refuses "verify-site: a served public key that isn't the key fails" "liberation-data.asc is not the public key"

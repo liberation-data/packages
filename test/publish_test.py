@@ -815,6 +815,44 @@ class FrontPage(unittest.TestCase):
             dotted.replace('app=1.0.0-1.', 'app=1.0.0-1'), listed[:2], apt={('app', '1.0.1'), ('app', '1.0.0-1.')})))
 
 
+class WaitFor(unittest.TestCase):
+    """verify-site --expect: every index the clients read must be the built one before any is kept (curl stubbed)."""
+
+    def test_waits_for_every_index_and_keeps_only_a_full_match(self):
+        built = {'deb/dists/stable/InRelease': b'in', 'deb/dists/stable/Release':
+                 b'Origin: x\nSHA256:\n ' + b'a' * 64 + b' 3 main/binary-amd64/Packages\n ' + b'b' * 64
+                 + b' 3 main/binary-amd64/Packages.gz\n', 'deb/dists/stable/Release.gpg': b'sig',
+                 'deb/dists/stable/main/binary-amd64/Packages': b'pkg', 'rpm/repodata/repomd.xml':
+                 b'<repomd xmlns="http://linux.duke.edu/metadata/repo"><data type="primary">'
+                 b'<location href="repodata/p.xml.gz"/></data></repomd>', 'rpm/repodata/repomd.xml.asc': b'asc',
+                 'rpm/repodata/p.xml.gz': b'p'}
+        with tempfile.TemporaryDirectory() as d:
+            for path, body in built.items():
+                os.makedirs(os.path.dirname(os.path.join(d, path)), exist_ok=True)
+                open(os.path.join(d, path), 'wb').write(body)
+            # Packages.gz is listed but not built: not waited for
+            self.assertEqual(sorted(verify_site.expected_indexes(d)), sorted(built))
+            served = {f'https://p/{k}': v for k, v in built.items()}
+            served['https://p/deb/dists/stable/Release'] = b'old'
+            del served['https://p/rpm/repodata/p.xml.gz']
+
+            def get(url):
+                if url not in served:
+                    raise RuntimeError(f'{url}: 404')
+                return served[url]
+            self.addCleanup(setattr, verify_site, 'curl_get', verify_site.curl_get)
+            self.addCleanup(verify_site.matched.clear)
+            verify_site.curl_get = get
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(verify_site.wait_for('https://p', d),
+                                 ['deb/dists/stable/Release', 'rpm/repodata/p.xml.gz'])
+                self.assertEqual(verify_site.matched, {})
+                served['https://p/deb/dists/stable/Release'] = built['deb/dists/stable/Release']
+                served['https://p/rpm/repodata/p.xml.gz'] = b'p'
+                self.assertIsNone(verify_site.wait_for('https://p', d))
+            self.assertEqual(verify_site.matched, served)
+
+
 class Extract(unittest.TestCase):
     """What the index step reads from a package, with rpm and dpkg-deb stubbed."""
 

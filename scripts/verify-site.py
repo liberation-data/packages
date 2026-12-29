@@ -5,8 +5,10 @@
 - InRelease and Release.gpg verify against the public key; each index file InRelease lists has the size and SHA256
   it gives; repomd.xml.asc verifies repomd.xml, and every file repomd.xml lists (primary, filelists, other) has the
   checksum it gives: dnf fetches filelists too, so one that doesn't match breaks it as surely as primary.
-- With --expect DIR (the site just built), the served InRelease and repomd.xml are DIR's: waits up to --wait seconds
-  for a deployment to go live.
+- With --expect DIR (the site just built), every index the clients read is DIR's, byte for byte: InRelease, Release,
+  Release.gpg and each file InRelease lists; repomd.xml, repomd.xml.asc and each file repomd.xml lists. It waits up to
+  --wait seconds for all of them at once, as just after a deployment a cache may still serve an old copy of one beside
+  the new ones; the checks below then read the copies that matched.
 - Every package the indexes list is reachable: for apt, <site>/deb/<Filename> answers with redirects ending in a 200
   of the size Packages gives; for dnf, xml:base + href answers likewise with the size primary.xml gives. HEAD only:
   nothing is downloaded. --min-redirects (default 1) is how many redirects each must follow at least.
@@ -39,12 +41,53 @@ def fail(msg):
     failures.append(msg)
 
 
+# What --expect waited for, by URL: the copies that matched, so the checks read the same ones (wait_for).
+matched = {}
+
+
 def curl_get(url):
+    if url in matched:
+        return matched[url]
     r = subprocess.run(['curl', '-fsSL', '--retry', '2', '--proto', '=https', '--proto-redir', '=https', url],
                        capture_output=True)
     if r.returncode != 0:
         raise RuntimeError(f'GET {url}: curl exit {r.returncode}: {r.stderr.decode().strip()}')
     return r.stdout
+
+
+def expected_indexes(expect):
+    """The index files the clients read, as paths in the site, from the site just built: apt's InRelease, Release,
+    Release.gpg and each file InRelease lists; dnf's repomd.xml, repomd.xml.asc and each file repomd.xml lists."""
+    apt = 'deb/dists/stable'
+    paths = [f'{apt}/InRelease', f'{apt}/Release', f'{apt}/Release.gpg']
+    release = open(os.path.join(expect, apt, 'Release'), 'rb').read().decode()
+    paths += [f'{apt}/{n}' for n in re.findall(r'^ [0-9a-f]{64}\s+\d+\s+(\S+)$', release.split('SHA256:', 1)[-1], re.M)]
+    paths += ['rpm/repodata/repomd.xml', 'rpm/repodata/repomd.xml.asc']
+    root = ET.fromstring(open(os.path.join(expect, 'rpm/repodata/repomd.xml'), 'rb').read())
+    ns = {'r': 'http://linux.duke.edu/metadata/repo'}
+    paths += ['rpm/' + d.find('r:location', ns).get('href') for d in root.findall('r:data', ns)]
+    return [p for p in paths if os.path.isfile(os.path.join(expect, p))]
+
+
+def wait_for(site, expect):
+    """None once the site serves every index of [expect] as it is there, keeping those copies (matched); else the paths
+    it doesn't serve so yet."""
+    got, missing = {}, []
+    for path in expected_indexes(expect):
+        url = f'{site}/{path}'
+        try:
+            body = curl_get(url)
+        except RuntimeError:
+            body = None
+        if body == open(os.path.join(expect, path), 'rb').read():
+            got[url] = body
+        else:
+            missing.append(path)
+    if missing:
+        print(f'not yet as built: {", ".join(missing)}', flush=True)
+        return missing
+    matched.update(got)
+    return None
 
 
 def curl_head_chain(url):
@@ -94,22 +137,19 @@ def check_site(a, site, tmp, home):
     if gpg_out(home, '--yes', '--dearmor', '--output', keyring, a.public_key).returncode != 0:
         raise RuntimeError(f'gpg could not read {a.public_key}')
 
-    want_inrelease = want_repomd = None
-    if a.expect:
-        want_inrelease = open(os.path.join(a.expect, 'deb/dists/stable/InRelease'), 'rb').read()
-        want_repomd = open(os.path.join(a.expect, 'rpm/repodata/repomd.xml'), 'rb').read()
     deadline = time.time() + a.wait
     while True:
-        try:
-            inrelease = curl_get(f'{site}/deb/dists/stable/InRelease')
-            repomd = curl_get(f'{site}/rpm/repodata/repomd.xml')
-        except RuntimeError as e:
-            inrelease = repomd = None
-            print(e, flush=True)
-        if inrelease is not None and (not a.expect or (inrelease == want_inrelease and repomd == want_repomd)):
-            break
+        missing = wait_for(site, a.expect) if a.expect else None
+        if missing is None:
+            try:
+                inrelease = curl_get(f'{site}/deb/dists/stable/InRelease')
+                repomd = curl_get(f'{site}/rpm/repodata/repomd.xml')
+                break
+            except RuntimeError as e:
+                print(e, flush=True)
+                missing = ['deb/dists/stable/InRelease or rpm/repodata/repomd.xml']
         if time.time() > deadline:
-            fail(f'{site} doesn\'t serve the expected indexes after {a.wait}s')
+            fail(f'{site} doesn\'t serve the expected indexes after {a.wait}s: {", ".join(missing)}')
             return finish()
         time.sleep(10)
 

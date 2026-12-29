@@ -76,9 +76,8 @@ def wait_for(site, expect):
     for path in expected_indexes(expect):
         url = f'{site}/{path}'
         try:
-            body = subprocess.run(['curl', '-fsSL', '--retry', '2', '--proto', '=https', '--proto-redir', '=https',
-                                   url], capture_output=True, check=True).stdout
-        except subprocess.CalledProcessError:
+            body = curl_get(url)
+        except RuntimeError:
             body = None
         if body == open(os.path.join(expect, path), 'rb').read():
             got[url] = body
